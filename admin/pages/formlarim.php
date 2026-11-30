@@ -5,12 +5,14 @@
  * Müşteri (firma) kullanıcılarının kendi formlarını gördüğü sayfa.
  * Form bağlantısı, QR kod, izinli müşteri listesi, Excel şablonu ile toplu
  * izinli müşteri yükleme ve telefon listesiyle çoklu izin kontrolü.
- * Form düzenleme / silme Form Yönetimi'nde kalır.
+ * Form ekleme / düzenleme bu sayfanın yetkisiyle yapılır (kayıt: FormHelper::formKaydet).
+ * Form silme Form Yönetimi'nde kalır.
  */
 
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/TelefonHelper.php';
+require_once __DIR__ . '/../includes/FormHelper.php';
 requireAuth();
 
 $user = Auth::user();
@@ -35,6 +37,9 @@ if (!$permissions['has_access']) {
 // Kullanıcının görebileceği firmalar (null = sınırsız)
 $firmaScopeIds = PageAuth::firmaScopeIds($permissions, $user['firma_id'] ?? null);
 $tekFirma = ($firmaScopeIds !== null && count($firmaScopeIds) <= 1);
+// Tek firmalı kullanıcıda form ekleme bu firmaya yapılır, firma seçimi gösterilmez
+$tekFirmaId = $tekFirma ? ($firmaScopeIds[0] ?? null) : null;
+$formEkleyebilir = $permissions['can_add'] && (!$tekFirma || $tekFirmaId !== null);
 
 // Müşteri Listesi bağlantısı için İzinli Müşteriler yetkisi
 $musteriYetki = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'izinli-musteriler.php');
@@ -152,7 +157,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     SELECT form_dil_id, form_dil_adi FROM dbo.tanim_FormDilleri
                     WHERE form_dil_durum = 1 ORDER BY form_dil_sira_no, form_dil_adi
                 ");
-                echo json_encode(['success' => true, 'data' => ['firmalar' => $firmalar ?: [], 'diller' => $diller ?: []]], JSON_UNESCAPED_UNICODE);
+                // Form ekleme/düzenleme modalındaki alan tablosu
+                $alanlar = ($permissions['can_add'] || $permissions['can_edit']) ? $db->fetchAll("
+                    SELECT form_alan_id, form_alan_kod, form_alan_adi, form_alan_tipi, form_alan_aciklama,
+                           form_alan_sabit, form_alan_varsayilan_eklensin, form_alan_varsayilan_zorunlu, form_alan_sira_no
+                    FROM dbo.tanim_FormAlanlari
+                    WHERE form_alan_durum = 1
+                    ORDER BY form_alan_sira_no, form_alan_adi
+                ") : [];
+                echo json_encode(['success' => true, 'data' => [
+                    'firmalar' => $firmalar ?: [],
+                    'diller'   => $diller ?: [],
+                    'alanlar'  => $alanlar ?: [],
+                ]], JSON_UNESCAPED_UNICODE);
+                break;
+
+            case 'get':
+                if (!$permissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Düzenleme yetkiniz yok']);
+                    break;
+                }
+                $form = formDetayGetir($db, $firmaScopeIds, $_POST['form_id'] ?? 0);
+                if (!$form) {
+                    echo json_encode(['success' => false, 'message' => 'Form bulunamadı veya erişim yetkiniz yok']);
+                    break;
+                }
+                echo json_encode(['success' => true, 'data' => $form], JSON_UNESCAPED_UNICODE);
+                break;
+
+            case 'save':
+                $post = $_POST;
+                if ($tekFirma) {
+                    $post['firma_id'] = $tekFirmaId; // tek firmalı kullanıcı başka firmaya form açamaz
+                }
+                echo json_encode(formKaydet($db, $user, $permissions, $firmaScopeIds, $post), JSON_UNESCAPED_UNICODE);
                 break;
 
             case 'sablon_yukle':
@@ -391,6 +429,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         #formTable td { vertical-align: middle; }
         .sonuc-kutu { max-height: 55vh; overflow: auto; }
         .izin-ikon { font-size: 1.1rem; }
+        .alan-tablo td, .alan-tablo th { vertical-align: middle; }
+        .alan-tablo tr.alan-kapali td:not(:first-child) { opacity: .5; }
+        .d-contents { display: contents; } /* modal-dialog-scrollable içinde form etiketi flex düzenini bozmasın */
     </style>
 </head>
 <body class="layout-fixed sidebar-expand-lg sidebar-open bg-body-tertiary">
@@ -511,6 +552,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <div class="card">
                         <div class="card-header">
                             <h3 class="card-title">Formlar</h3>
+                            <?php if ($formEkleyebilir): ?>
+                            <div class="card-tools">
+                                <button type="button" class="btn btn-primary btn-sm" onclick="yeniForm()">
+                                    <i class="bi bi-plus-circle"></i> Yeni Form
+                                </button>
+                            </div>
+                            <?php endif; ?>
                         </div>
                         <div class="card-body">
                             <table id="formTable" class="table table-bordered table-striped table-hover" style="width:100%">
@@ -536,6 +584,153 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php include __DIR__ . '/../includes/footer.php'; ?>
     </div>
 
+    <?php if ($permissions['can_add'] || $permissions['can_edit']): ?>
+    <!-- Form Ekle / Düzenle Modal -->
+    <div class="modal fade" id="formModal" tabindex="-1" aria-labelledby="formModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="formModalLabel">Yeni Form</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <form id="formForm" class="d-contents">
+                    <div class="modal-body">
+                        <input type="hidden" id="form_id" name="form_id" value="">
+
+                        <ul class="nav nav-tabs mb-3" role="tablist">
+                            <li class="nav-item" role="presentation">
+                                <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabGenel" type="button" role="tab">
+                                    <i class="bi bi-info-circle"></i> Genel
+                                </button>
+                            </li>
+                            <li class="nav-item" role="presentation">
+                                <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabAlanlar" type="button" role="tab">
+                                    <i class="bi bi-list-check"></i> Form Alanları <span class="badge text-bg-secondary" id="alanSayaci">0</span>
+                                </button>
+                            </li>
+                            <li class="nav-item" role="presentation">
+                                <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabMetinler" type="button" role="tab">
+                                    <i class="bi bi-file-text"></i> Metinler
+                                </button>
+                            </li>
+                        </ul>
+
+                        <div class="tab-content">
+                            <!-- Genel -->
+                            <div class="tab-pane fade show active" id="tabGenel" role="tabpanel">
+                                <div class="row g-3">
+                                    <?php if (!$tekFirma): ?>
+                                    <div class="col-md-6">
+                                        <label for="firma_id" class="form-label">Firma <span class="text-danger">*</span></label>
+                                        <select class="form-select" id="firma_id" name="firma_id" style="width: 100%;" required></select>
+                                    </div>
+                                    <?php endif; ?>
+                                    <div class="col-md-6">
+                                        <label for="form_adi" class="form-label">Form Adı <span class="text-danger">*</span></label>
+                                        <input type="text" class="form-control" id="form_adi" name="form_adi" maxlength="200" required>
+                                    </div>
+                                    <div class="col-md-6">
+                                        <label for="form_dil_id" class="form-label">Form Dili</label>
+                                        <select class="form-select" id="form_dil_id" name="form_dil_id" style="width: 100%;"></select>
+                                    </div>
+                                    <div class="col-md-6 d-flex align-items-end gap-4 flex-wrap">
+                                        <div class="form-check form-switch">
+                                            <input class="form-check-input" type="checkbox" role="switch" id="form_sms_onay" name="form_sms_onay" value="1" checked>
+                                            <label class="form-check-label" for="form_sms_onay">SMS ile doğrulama</label>
+                                        </div>
+                                        <div class="form-check form-switch">
+                                            <input class="form-check-input" type="checkbox" role="switch" id="form_durum" name="form_durum" value="1" checked>
+                                            <label class="form-check-label" for="form_durum">Aktif</label>
+                                        </div>
+                                    </div>
+                                    <div class="col-md-12 d-none" id="formLinkKutu">
+                                        <label class="form-label" for="form_link">Form Bağlantısı</label>
+                                        <div class="input-group">
+                                            <span class="input-group-text"><i class="bi bi-lock"></i></span>
+                                            <input type="text" class="form-control form-link bg-body-secondary" id="form_link" readonly tabindex="-1">
+                                            <button class="btn btn-outline-secondary" type="button" onclick="linkKopyala($('#form_link').val())" title="Kopyala">
+                                                <i class="bi bi-clipboard"></i>
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Form Alanları -->
+                            <div class="tab-pane fade" id="tabAlanlar" role="tabpanel">
+                                <div class="d-flex justify-content-between align-items-center mb-2">
+                                    <small class="text-muted">Forma eklenecek alanları ve zorunluluk durumlarını seçin. Kilitli alanlar her formda bulunur.</small>
+                                    <div class="btn-group btn-group-sm">
+                                        <button type="button" class="btn btn-outline-primary" onclick="tumAlanlar(true)">Tümünü Ekle</button>
+                                        <button type="button" class="btn btn-outline-secondary" onclick="tumAlanlar(false)">Tümünü Kaldır</button>
+                                    </div>
+                                </div>
+                                <table class="table table-sm table-hover alan-tablo mb-0">
+                                    <thead class="table-light">
+                                        <tr>
+                                            <th class="text-center" style="width: 130px;">Forma Eklensin</th>
+                                            <th>Form Alanı</th>
+                                            <th style="width: 120px;">Tip</th>
+                                            <th class="text-center" style="width: 130px;">Zorunlu</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="alanListesi"></tbody>
+                                </table>
+                            </div>
+
+                            <!-- Metinler -->
+                            <div class="tab-pane fade" id="tabMetinler" role="tabpanel">
+                                <div class="row g-3">
+                                    <div class="col-md-12">
+                                        <label for="form_aydinlatma_metni" class="form-label">Aydınlatma Metni</label>
+                                        <textarea class="form-control" id="form_aydinlatma_metni" name="form_aydinlatma_metni" rows="5"></textarea>
+                                    </div>
+                                    <div class="col-md-12">
+                                        <label for="form_acik_riza_metni" class="form-label">Açık Rıza Metni</label>
+                                        <textarea class="form-control" id="form_acik_riza_metni" name="form_acik_riza_metni" rows="5"></textarea>
+                                    </div>
+                                    <div class="col-md-12">
+                                        <div class="d-flex justify-content-between align-items-center">
+                                            <label for="form_etk_metni" class="form-label mb-1">ETK (Ticari Elektronik İleti) Metni</label>
+                                            <div class="form-check form-switch">
+                                                <input class="form-check-input" type="checkbox" role="switch" id="form_etk_zorunlu" name="form_etk_zorunlu" value="1">
+                                                <label class="form-check-label" for="form_etk_zorunlu">Onay zorunlu</label>
+                                            </div>
+                                        </div>
+                                        <textarea class="form-control" id="form_etk_metni" name="form_etk_metni" rows="4"></textarea>
+                                    </div>
+                                    <div class="col-md-12">
+                                        <div class="d-flex justify-content-between align-items-center">
+                                            <label for="form_gps_metni" class="form-label mb-1">Konum (GPS) Metni</label>
+                                            <div class="form-check form-switch">
+                                                <input class="form-check-input" type="checkbox" role="switch" id="form_gps_zorunlu" name="form_gps_zorunlu" value="1">
+                                                <label class="form-check-label" for="form_gps_zorunlu">Onay zorunlu</label>
+                                            </div>
+                                        </div>
+                                        <textarea class="form-control" id="form_gps_metni" name="form_gps_metni" rows="3"></textarea>
+                                    </div>
+                                    <div class="col-md-12">
+                                        <label for="form_tesekkur_metni" class="form-label">Teşekkür Metni</label>
+                                        <textarea class="form-control" id="form_tesekkur_metni" name="form_tesekkur_metni" rows="3" placeholder="Form gönderildikten sonra gösterilir"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
+                            <i class="bi bi-x-circle"></i> İptal
+                        </button>
+                        <button type="submit" class="btn btn-primary" id="kaydetBtn">
+                            <i class="bi bi-save"></i> Kaydet
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <!-- QR Modal -->
     <div class="modal fade" id="qrModal" tabindex="-1" aria-labelledby="qrModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
@@ -547,7 +742,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <div class="modal-body text-center">
                     <div id="qrKutu" class="border mb-3"></div>
                     <div class="input-group">
-                        <input type="text" class="form-control form-link" id="qr_link" readonly>
+                        <span class="input-group-text"><i class="bi bi-lock"></i></span>
+                        <input type="text" class="form-control form-link bg-body-secondary" id="qr_link" readonly tabindex="-1">
                         <button class="btn btn-outline-secondary" type="button" onclick="linkKopyala($('#qr_link').val())" title="Kopyala">
                             <i class="bi bi-clipboard"></i>
                         </button>
@@ -686,11 +882,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         const TEK_FIRMA = <?= $tekFirma ? 'true' : 'false' ?>;
         const permissions = {
             canAdd: <?= $permissions['can_add'] ? 'true' : 'false' ?>,
+            canEdit: <?= $permissions['can_edit'] ? 'true' : 'false' ?>,
             musteriListesi: <?= !empty($musteriYetki['has_access']) ? 'true' : 'false' ?>
         };
         const API_YONETIMI = <?= !empty($apiYetki['has_access']) ? 'true' : 'false' ?>;
 
-        let dataTable, qrModal, yukleModal, kontrolModal;
+        let dataTable, qrModal, yukleModal, kontrolModal, formModal;
+        let alanTanimlari = [];
         let currentfilters = {};
         let formlarById = {};
         let qrDosyaAdi = 'form-qr.png';
@@ -740,6 +938,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $('.select2-filter').select2({ theme: 'bootstrap-5', width: '100%', placeholder: 'Tümü', allowClear: true });
 
+            if (document.getElementById('formModal')) {
+                formModal = new bootstrap.Modal(document.getElementById('formModal'));
+                $('#firma_id, #form_dil_id').select2({ theme: 'bootstrap-5', width: '100%', placeholder: 'Seçiniz...', dropdownParent: $('#formModal') });
+
+                $('#formForm').on('submit', function(e) {
+                    e.preventDefault();
+                    saveForm();
+                });
+
+                // "Eklensin" kapanınca "Zorunlu" da kapanır
+                $('#alanListesi').on('change', '.alan-eklensin', function() {
+                    const $satir = $(this).closest('tr');
+                    const acik = this.checked;
+                    $satir.toggleClass('alan-kapali', !acik);
+                    $satir.find('.alan-zorunlu').prop('disabled', !acik);
+                    if (!acik) $satir.find('.alan-zorunlu').prop('checked', false);
+                    alanSayaciGuncelle();
+                });
+            }
+
             loadFiltreler();
             loadFormList();
             loadStats();
@@ -772,9 +990,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         function loadFiltreler() {
             $.post('', { action: 'filtre_list' }, function(r) {
                 if (!r.success) return;
-                r.data.firmalar.forEach(f => $('#filter_firma_id').append(new Option(f.firma_adi, f.firma_id, false, false)));
-                r.data.diller.forEach(d => $('#filter_form_dil_id').append(new Option(d.form_dil_adi, d.form_dil_id, false, false)));
-                $('.select2-filter').trigger('change.select2');
+                $('#firma_id').empty().append(new Option('Seçiniz...', '', false, false));
+                r.data.firmalar.forEach(f => {
+                    $('#filter_firma_id').append(new Option(f.firma_adi, f.firma_id, false, false));
+                    $('#firma_id').append(new Option(f.firma_adi, f.firma_id, false, false));
+                });
+                r.data.diller.forEach(d => {
+                    $('#filter_form_dil_id').append(new Option(d.form_dil_adi, d.form_dil_id, false, false));
+                    $('#form_dil_id').append(new Option(d.form_dil_adi, d.form_dil_id, false, false));
+                });
+                alanTanimlari = r.data.alanlar || [];
+                $('.select2-filter, #firma_id, #form_dil_id').trigger('change.select2');
             }, 'json');
         }
 
@@ -824,6 +1050,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 const qr = `<button type="button" class="btn btn-sm btn-primary" onclick="qrAc(${f.form_id})"><i class="bi bi-qr-code"></i> QR Kodu</button>`;
 
                 let menu = '';
+                if (permissions.canEdit) {
+                    menu += `<li><a class="dropdown-item" href="#" onclick="editForm(${f.form_id}); return false;"><i class="bi bi-pencil me-2"></i>Düzenle</a></li>
+                             <li><hr class="dropdown-divider"></li>`;
+                }
                 if (permissions.musteriListesi) {
                     menu += `<li><a class="dropdown-item" href="/Admin/izinli-musteriler?form_id=${f.form_id}"><i class="bi bi-list-ul me-2"></i>Müşteri Listesi</a></li>`;
                 }
@@ -860,6 +1090,159 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             });
 
             dataTable.columns.adjust().draw();
+        }
+
+        /* ---------- Form Ekle / Düzenle ---------- */
+
+        // Alan tablosunu tanımlardan çizer; secimler: {alan_id: zorunlu} (null ise varsayılanlar)
+        function alanTablosuCiz(secimler) {
+            const $govde = $('#alanListesi').empty();
+
+            alanTanimlari.forEach(a => {
+                const id = a.form_alan_id;
+                const sabit = a.form_alan_sabit == 1;
+                let eklensin, zorunlu;
+
+                if (sabit) {
+                    eklensin = true; zorunlu = true;
+                } else if (secimler === null) {
+                    eklensin = a.form_alan_varsayilan_eklensin == 1;
+                    zorunlu = eklensin && a.form_alan_varsayilan_zorunlu == 1;
+                } else {
+                    eklensin = Object.prototype.hasOwnProperty.call(secimler, id);
+                    zorunlu = eklensin && secimler[id] == 1;
+                }
+
+                const kilit = sabit ? 'disabled' : '';
+                // Sabit alanlar disabled olduğu için POST'a gitmez; sunucu bunları zaten ekler
+                $govde.append(`
+                    <tr class="${eklensin ? '' : 'alan-kapali'}">
+                        <td>
+                            <div class="form-check form-switch d-flex justify-content-center">
+                                <input class="form-check-input alan-eklensin" type="checkbox" role="switch" id="alan_e_${id}" name="alan_eklensin[]" value="${id}" ${eklensin ? 'checked' : ''} ${kilit}>
+                                <label class="form-check-label" for="alan_e_${id}"></label>
+                            </div>
+                        </td>
+                        <td>
+                            <label for="alan_e_${id}" class="mb-0"><strong>${escapeHtml(a.form_alan_adi)}</strong></label>
+                            ${sabit ? '<i class="bi bi-lock-fill text-muted ms-1" title="Her formda zorunlu"></i>' : ''}
+                            ${a.form_alan_aciklama ? `<br><small class="text-muted">${escapeHtml(a.form_alan_aciklama)}</small>` : ''}
+                        </td>
+                        <td><span class="badge text-bg-light border">${escapeHtml(a.form_alan_tipi)}</span></td>
+                        <td>
+                            <div class="form-check form-switch d-flex justify-content-center">
+                                <input class="form-check-input alan-zorunlu" type="checkbox" role="switch" id="alan_z_${id}" name="alan_zorunlu[]" value="${id}" ${zorunlu ? 'checked' : ''} ${(sabit || !eklensin) ? 'disabled' : ''}>
+                                <label class="form-check-label" for="alan_z_${id}"></label>
+                            </div>
+                        </td>
+                    </tr>
+                `);
+            });
+
+            alanSayaciGuncelle();
+        }
+
+        function alanSayaciGuncelle() {
+            $('#alanSayaci').text($('#alanListesi .alan-eklensin:checked').length);
+        }
+
+        function tumAlanlar(ac) {
+            $('#alanListesi .alan-eklensin:not(:disabled)').each(function() {
+                $(this).prop('checked', ac).trigger('change');
+            });
+        }
+
+        function formuSifirla() {
+            document.getElementById('formForm').reset();
+            $('#form_id').val('');
+            $('#firma_id').val(currentfilters.firma_id || '').trigger('change.select2');
+            $('#form_dil_id').val($('#form_dil_id option:first').val()).trigger('change.select2');
+            $('#formLinkKutu').addClass('d-none');
+            bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-bs-target="#tabGenel"]')).show();
+        }
+
+        function yeniForm() {
+            formuSifirla();
+            $('#formModalLabel').text('Yeni Form');
+            alanTablosuCiz(null);
+            formModal.show();
+        }
+
+        function editForm(formId) {
+            $.post('', { action: 'get', form_id: formId }, function(r) {
+                if (!r.success) {
+                    showToast(r.message || 'Form yüklenemedi', 'error');
+                    return;
+                }
+                const f = r.data;
+                formuSifirla();
+
+                $('#form_id').val(f.form_id);
+                $('#form_adi').val(f.form_adi);
+                $('#firma_id').val(f.firma_id).trigger('change.select2');
+                $('#form_dil_id').val(f.form_dil_id || '').trigger('change.select2');
+                $('#form_sms_onay').prop('checked', f.form_sms_onay == 1);
+                $('#form_durum').prop('checked', f.form_durum == 1);
+                $('#form_aydinlatma_metni').val(f.form_aydinlatma_metni || '');
+                $('#form_acik_riza_metni').val(f.form_acik_riza_metni || '');
+                $('#form_etk_metni').val(f.form_etk_metni || '');
+                $('#form_etk_zorunlu').prop('checked', f.form_etk_zorunlu == 1);
+                $('#form_gps_metni').val(f.form_gps_metni || '');
+                $('#form_gps_zorunlu').prop('checked', f.form_gps_zorunlu == 1);
+                $('#form_tesekkur_metni').val(f.form_tesekkur_metni || '');
+
+                $('#form_link').val(formLinki(f.form_uniqid));
+                $('#formLinkKutu').removeClass('d-none');
+
+                const secimler = {};
+                (f.alanlar || []).forEach(a => { secimler[a.form_alan_id] = a.form_alani_zorunlu; });
+                alanTablosuCiz(secimler);
+
+                $('#formModalLabel').text('Form Düzenle: ' + f.form_adi);
+                formModal.show();
+            }, 'json').fail(function() {
+                showToast('Kayıt yüklenirken hata oluştu', 'error');
+            });
+        }
+
+        function saveForm() {
+            const firmaEksik = !TEK_FIRMA && !$('#firma_id').val();
+            if (firmaEksik || !$('#form_adi').val().trim()) {
+                bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-bs-target="#tabGenel"]')).show();
+                showToast(TEK_FIRMA ? 'Form adı zorunludur' : 'Firma ve form adı zorunludur', 'warning');
+                return;
+            }
+
+            const formData = new FormData(document.getElementById('formForm'));
+            formData.append('action', 'save');
+
+            const $btn = $('#kaydetBtn');
+            $btn.prop('disabled', true).html('<i class="bi bi-hourglass-split"></i> Kaydediliyor...');
+
+            $.ajax({
+                url: '',
+                method: 'POST',
+                data: formData,
+                processData: false,
+                contentType: false,
+                dataType: 'json',
+                success: function(r) {
+                    if (r.success) {
+                        showToast(r.message, 'success');
+                        formModal.hide();
+                        loadFormList();
+                        loadStats();
+                    } else {
+                        showToast(r.message, 'error');
+                    }
+                },
+                error: function() {
+                    showToast('Kayıt sırasında hata oluştu', 'error');
+                },
+                complete: function() {
+                    $btn.prop('disabled', false).html('<i class="bi bi-save"></i> Kaydet');
+                }
+            });
         }
 
         /* ---------- Link / QR ---------- */
