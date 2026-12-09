@@ -167,6 +167,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         f.firma_max_alt_firma_sayisi,
                         f.firma_max_kullanici_sayisi,
                         f.firma_durum,
+                        CONVERT(VARCHAR(10), f.firma_pasif_tarihi, 23) as firma_pasif_tarihi,
                         uf.firma_adi as ust_firma_adi,
                         (SELECT count(*) FROM Firmalar a WHERE a.firma_ust_firma_id = f.firma_id) as alt_firma_sayisi,
                         (SELECT count(*) FROM kullanicilar k WHERE k.kullanici_firma_id = f.firma_id) as kullanici_sayisi,
@@ -194,7 +195,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
-                $firma = $db->fetchOne("SELECT * FROM Firmalar WHERE firma_id = ?", [$firmaid]);
+                $firma = $db->fetchOne("SELECT *, CONVERT(VARCHAR(10), firma_pasif_tarihi, 23) AS firma_pasif_tarihi_str FROM Firmalar WHERE firma_id = ?", [$firmaid]);
                 echo json_encode(['success' => true, 'data' => $firma]);
                 break;
 
@@ -287,6 +288,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                $ilId = (int)($_POST['firma_il_id'] ?? 0) ?: null;
+                if ($ilId !== null && !$db->fetchOne("SELECT il_id FROM tanim_Iller WHERE il_id = ? AND il_durum = 1", [$ilId])) {
+                    echo json_encode(['success' => false, 'message' => 'Seçilen il geçersiz!']);
+                    break;
+                }
+
+                if (mb_strlen(trim($_POST['firma_basvuru_formu_linki'] ?? '')) > 500) {
+                    echo json_encode(['success' => false, 'message' => 'Başvuru formu linki en fazla 500 karakter olabilir!']);
+                    break;
+                }
+
                 $ustFirmaId = $_POST['firma_ust_firma_id'] ?? '';
                 $ustFirmaId = ($ustFirmaId === '' || $ustFirmaId == 0) ? null : (int)$ustFirmaId;
 
@@ -362,6 +374,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
+                // Tarihli pasife alma: tarih gelince cron (firma_pasif_tarihi) firmayı pasife alır
+                $firmaDurum = isset($_POST['firma_durum']) ? 1 : 0;
+                $pasifTarihi = trim($_POST['firma_pasif_tarihi'] ?? '');
+                if ($pasifTarihi !== '') {
+                    $dt = DateTime::createFromFormat('!Y-m-d', $pasifTarihi);
+                    if (!$dt || $dt->format('Y-m-d') !== $pasifTarihi) {
+                        echo json_encode(['success' => false, 'message' => 'Pasife alınma tarihi geçersiz!']);
+                        break;
+                    }
+                    if ($firmaDurum === 1 && $pasifTarihi <= date('Y-m-d')) {
+                        echo json_encode(['success' => false, 'message' => 'Pasife alınma tarihi bugün veya geçmişte; firmayı hemen pasife almak için Aktif işaretini kaldırın.']);
+                        break;
+                    }
+                }
+
                 $data = [
                     'firma_ust_firma_id'         => $ustFirmaId,
                     'firma_adi'                  => $firmaAdi,
@@ -372,11 +399,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'firma_internet_sitesi'      => trim($_POST['firma_internet_sitesi'] ?? '') ?: null,
                     'firma_kep_adresi'           => $kepAdresi ?: null,
                     'firma_email'                => $email ?: null,
+                    'firma_il_id'                => $ilId,
+                    'firma_basvuru_formu_linki'  => trim($_POST['firma_basvuru_formu_linki'] ?? '') ?: null,
                     'firma_yetkili_ad_soyad'     => trim($_POST['firma_yetkili_ad_soyad'] ?? '') ?: null,
                     'firma_irtibat_kisisi'       => trim($_POST['firma_irtibat_kisisi'] ?? '') ?: null,
                     'firma_max_alt_firma_sayisi' => $maxAlt,
                     'firma_max_kullanici_sayisi' => $maxKullanici,
-                    'firma_durum'                => isset($_POST['firma_durum']) ? 1 : 0,
+                    'firma_durum'                => $firmaDurum,
+                    'firma_pasif_tarihi'         => $pasifTarihi ?: null,
                 ];
 
                 if ($firmaid > 0) {
@@ -788,6 +818,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </div>
 
                             <div class="col-md-6">
+                                <label for="firma_il_id" class="form-label">İl</label>
+                                <select class="form-select" id="firma_il_id" name="firma_il_id" style="width: 100%;">
+                                    <option value=""></option>
+                                    <?php foreach ($db->fetchAll("SELECT il_id, il_adi FROM tanim_Iller WHERE il_durum = 1 ORDER BY il_adi") as $il): ?>
+                                    <option value="<?= (int)$il['il_id'] ?>"><?= htmlspecialchars($il['il_adi']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_basvuru_formu_linki" class="form-label">İlgili Kişi Başvuru Formu Linki</label>
+                                <input type="text" class="form-control" id="firma_basvuru_formu_linki" name="firma_basvuru_formu_linki" maxlength="500" placeholder="https://">
+                            </div>
+
+                            <div class="col-md-6">
                                 <label for="firma_yetkili_ad_soyad" class="form-label">Yetkili İsim Soyisim</label>
                                 <input type="text" class="form-control" id="firma_yetkili_ad_soyad" name="firma_yetkili_ad_soyad" maxlength="150">
                             </div>
@@ -814,6 +859,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     <input class="form-check-input" type="checkbox" id="firma_durum" name="firma_durum" checked>
                                     <label class="form-check-label" for="firma_durum">Aktif</label>
                                 </div>
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_pasif_tarihi" class="form-label">Pasife Alınma Tarihi</label>
+                                <input type="date" class="form-control" id="firma_pasif_tarihi" name="firma_pasif_tarihi">
+                                <div class="form-text">Bu tarihte firma otomatik pasife alınır; formlar, API ve giriş kapanır.</div>
                             </div>
                         </div>
 
@@ -1079,6 +1130,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 language: { noResults: () => 'Sonuç bulunamadı' }
             });
 
+            $('#firma_il_id').select2({
+                theme: 'bootstrap-5',
+                width: '100%',
+                dropdownParent: $('#firmaModal'),
+                placeholder: 'İl seçin',
+                allowClear: true,
+                language: { noResults: () => 'Sonuç bulunamadı' }
+            });
+
             loadFirmaList();
             loadStats();
             loadFilterUstFirmalar();
@@ -1198,9 +1258,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             dataTable.clear();
 
             firmalar.forEach(firma => {
-                const durumBadge = firma.firma_durum
+                let durumBadge = firma.firma_durum
                     ? '<span class="status-badge status-active">Aktif</span>'
                     : '<span class="status-badge status-inactive">Pasif</span>';
+                if (firma.firma_durum && firma.firma_pasif_tarihi) {
+                    const [y, a, g] = firma.firma_pasif_tarihi.split('-');
+                    durumBadge += `<br><small class="badge bg-warning text-dark mt-1">${g}.${a}.${y} tarihinde pasif</small>`;
+                }
 
                 const maxAlt = parseInt(firma.firma_max_alt_firma_sayisi) || 0;
                 const maxKul = parseInt(firma.firma_max_kullanici_sayisi) || 0;
@@ -1319,6 +1383,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('firma_max_kullanici_sayisi').value = 0;
             document.getElementById('firma_durum').checked = true;
             $('#firma_ust_firma_id').val('').trigger('change.select2');
+            $('#firma_il_id').val('').trigger('change.select2');
             document.getElementById('firmaModalLabel').textContent = 'Yeni Firma Ekle';
         }
 
@@ -1378,11 +1443,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         document.getElementById('firma_internet_sitesi').value = firma.firma_internet_sitesi || '';
                         document.getElementById('firma_email').value = firma.firma_email || '';
                         document.getElementById('firma_kep_adresi').value = firma.firma_kep_adresi || '';
+                        $('#firma_il_id').val(firma.firma_il_id || '').trigger('change.select2');
+                        document.getElementById('firma_basvuru_formu_linki').value = firma.firma_basvuru_formu_linki || '';
                         document.getElementById('firma_yetkili_ad_soyad').value = firma.firma_yetkili_ad_soyad || '';
                         document.getElementById('firma_irtibat_kisisi').value = firma.firma_irtibat_kisisi || '';
                         document.getElementById('firma_max_alt_firma_sayisi').value = firma.firma_max_alt_firma_sayisi ?? 0;
                         document.getElementById('firma_max_kullanici_sayisi').value = firma.firma_max_kullanici_sayisi ?? 0;
                         document.getElementById('firma_durum').checked = firma.firma_durum == 1;
+                        document.getElementById('firma_pasif_tarihi').value = firma.firma_pasif_tarihi_str || '';
 
                         document.getElementById('firmaModalLabel').textContent = 'Firma Düzenle';
 

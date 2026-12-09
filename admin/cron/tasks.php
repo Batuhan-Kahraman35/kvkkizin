@@ -174,6 +174,7 @@ function gorevCalistir(string $gorevKodu, array $params, $db): array
         'sms_kredi_guncelle' => 'gorevSmsKrediGuncelle',
         'webhook_gonder'     => 'gorevWebhookGonder',
         'api_temizle'        => 'gorevApiTemizle',
+        'firma_pasif_tarihi' => 'gorevFirmaPasifTarihi',
     ];
 
     if (!isset($eslesme[$gorevKodu])) {
@@ -458,6 +459,40 @@ function gorevApiTemizle(array $params, $db): array
     echo "Api_Bekleyen_Basvurular: süresi dolan $bekleyen tamamlanmamış başvuru silindi\n";
 
     return ['durum' => 1, 'sonuc' => "log $log, gönderim $gonderim, bekleyen $bekleyen silindi", 'cikti' => ob_get_clean()];
+}
+
+// ================================================================
+// GÖREV: firma_pasif_tarihi
+// Pasife alınma tarihi gelmiş aktif firmaları pasife alır
+// (firma_durum = 0 → formlar, API ve giriş kapanır)
+// ================================================================
+function gorevFirmaPasifTarihi(array $params, $db): array
+{
+    ob_start();
+
+    $firmalar = $db->fetchAll("
+        SELECT firma_id, firma_adi, CONVERT(VARCHAR(10), firma_pasif_tarihi, 23) AS pasif_tarihi
+        FROM dbo.Firmalar
+        WHERE firma_durum = 1
+          AND firma_pasif_tarihi IS NOT NULL
+          AND firma_pasif_tarihi <= CAST(GETDATE() AS DATE)
+        ORDER BY firma_id
+    ");
+
+    $adet = 0;
+    foreach ($firmalar as $f) {
+        $db->update('Firmalar', [
+            'firma_durum'                    => 0,
+            'firma_guncelleme_tarihi'        => date('Y-m-d H:i:s'),
+            'firma_guncelleyen_kullanici_id' => 0,
+        ], ['firma_id' => $f['firma_id']]);
+        $adet++;
+        echo "#{$f['firma_id']} {$f['firma_adi']} ({$f['pasif_tarihi']}) → pasif\n";
+    }
+
+    echo "Pasife alınan firma: $adet\n";
+
+    return ['durum' => 1, 'sonuc' => "$adet firma pasife alındı", 'cikti' => ob_get_clean()];
 }
 
 // ================================================================
