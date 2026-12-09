@@ -417,6 +417,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'telefon'  => $telefon,
                         'success'  => !empty($sonuc['success']),
                         'message'  => !empty($sonuc['success']) ? 'Gönderildi' : ($sonuc['message'] ?? 'Gönderim başarısız'),
+                        'cozum'    => $sonuc['cozum'] ?? null,
                         'http_kod' => $sonuc['http_kod'] ?? null,
                         'log_id'   => $sonuc['log_id'] ?? null,
                         'yanit'    => mb_substr((string)($sonuc['ham'] ?? ''), 0, 1000, 'UTF-8'),
@@ -1174,8 +1175,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         let testSmsModal;
         const testMesajVarsayilan = <?= json_encode('Bu bir test mesajıdır. ' . $siteTitle . ' - Kalan kredi: {kredi}', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
         const testKullaniciTelefon = <?= json_encode((string)$kullaniciTelefon, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP) ?>;
-        // Her açılışta listeye eklenen sabit test alıcısı
-        const TEST_SABIT_TELEFON = '905550000000';
         const TEST_TEL_ANAHTAR = 'smsTestTelefonlar';
         let testHesapKredi = {};
 
@@ -1185,11 +1184,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             try { liste = JSON.parse(localStorage.getItem(TEST_TEL_ANAHTAR) || '[]'); } catch (e) { liste = []; }
             if (!Array.isArray(liste) || liste.length === 0) {
                 liste = testKullaniciTelefon ? [testKullaniciTelefon] : [];
-            }
-            // Sabit numara her zaman listede olur (aynı numaranın farklı yazımı tekrar eklenmez)
-            const rakam = t => String(t).replace(/\D/g, '').slice(-10);
-            if (!liste.some(t => rakam(t) === rakam(TEST_SABIT_TELEFON))) {
-                liste.push(TEST_SABIT_TELEFON);
             }
             const $t = $('#test_telefon').empty();
             liste.forEach(tel => $t.append(new Option(tel, tel, true, true)));
@@ -1293,8 +1287,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $.ajax({
                 url: '', method: 'POST', dataType: 'json', data: $.param(formData),
                 success: function(data) {
-                    const sinif = data.success ? 'success' : 'danger';
-                    const ikon = data.success ? 'bi-check-circle-fill' : 'bi-x-circle-fill';
+                    // Kısmi başarı (en az bir numaraya gitti) sarı gösterilir
+                    const kismi = !data.success && (data.sonuclar || []).some(s => s.success);
+                    const sinif = data.success ? 'success' : (kismi ? 'warning' : 'danger');
+                    const ikon = data.success ? 'bi-check-circle-fill' : (kismi ? 'bi-exclamation-triangle-fill' : 'bi-x-circle-fill');
                     let detay = '';
                     if (data.aciklama) detay += `<div class="mt-2 fw-semibold"><i class="bi bi-info-circle"></i> ${escapeHtml(data.aciklama)}</div>`;
                     if (data.kredi !== null && data.kredi !== undefined) {
@@ -1309,12 +1305,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             `<b>${escapeHtml(s.telefon)}</b> — ${escapeHtml(s.message)}` +
                             (s.http_kod ? ` <small>· HTTP: ${escapeHtml(s.http_kod)}</small>` : '') +
                             (s.log_id ? ` <small>· Log No: ${escapeHtml(s.log_id)}</small>` : '') +
-                            (s.yanit ? `<pre class="small mb-0 mt-1" style="white-space: pre-wrap; max-height: 100px;">${escapeHtml(s.yanit)}</pre>` : '');
+                            (s.cozum ? `<div class="small mt-1"><i class="bi bi-lightbulb"></i> ${escapeHtml(s.cozum)}</div>` : '') +
+                            (s.yanit ? `<pre class="small mb-0 mt-1" style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 100px;">${escapeHtml(s.yanit)}</pre>` : '');
                     });
                     $('#test_sonuc').removeClass('d-none').html(
                         `<div class="alert alert-${sinif} mb-0"><i class="bi ${ikon}"></i> ${escapeHtml(data.message)}${detay}</div>`
                     );
-                    showToast(data.message, data.success ? 'success' : 'error');
+                    showToast(data.message, data.success ? 'success' : (kismi ? 'warning' : 'error'));
                 },
                 error: function() { showToast('Sunucu hatası oluştu', 'error'); },
                 complete: function() {

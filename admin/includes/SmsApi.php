@@ -171,10 +171,24 @@ class SmsApi {
         $mesaj = $basarili ? 'İstek başarılı' : ('HTTP ' . $httpKod . ' yanıtı alındı');
 
         // Operatör HTTP 200 dönüp gövdede hata bildirebilir (ör. ERR_INVALID_SMS_SENDER)
+        $cozum = null;
         $govdeHatasi = self::govdeHatasi($data);
         if ($govdeHatasi !== null) {
             $basarili = false;
             $mesaj = $govdeHatasi;
+
+            // Hata kodunun Türkçe açıklaması SmsOperatorHatalari tablosundan (operatöre özel satır önce)
+            $tanim = Database::getInstance()->fetchOne("
+                SELECT TOP 1 sms_operator_hata_aciklama, sms_operator_hata_cozum
+                FROM SmsOperatorHatalari
+                WHERE Durum = 1 AND sms_operator_hata_kod = ?
+                  AND (sms_operator_hata_operator_id = ? OR sms_operator_hata_operator_id IS NULL)
+                ORDER BY CASE WHEN sms_operator_hata_operator_id IS NULL THEN 1 ELSE 0 END
+            ", [strtok($govdeHatasi, ' '), (int)($hesap['sms_hesap_operator_id'] ?? 0)]);
+            if ($tanim) {
+                $mesaj = strtok($govdeHatasi, ' ') . ' - ' . $tanim['sms_operator_hata_aciklama'];
+                $cozum = $tanim['sms_operator_hata_cozum'];
+            }
         }
 
         return [
@@ -183,6 +197,7 @@ class SmsApi {
             'data'     => $data === null ? $ham : $data,
             'ham'      => $ham,
             'message'  => $mesaj,
+            'cozum'    => $cozum,
         ];
     }
 
