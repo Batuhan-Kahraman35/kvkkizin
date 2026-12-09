@@ -33,6 +33,11 @@ if (!$permissions['has_access']) {
 $firmaScopeIds = PageAuth::firmaScopeIds($permissions, $user['firma_id'] ?? null);
 $sablonYonetimi = !empty($permissions['is_admin']) || !empty($permissions['can_edit']);
 
+// Firma bilgilerini modaldan düzenleme yetkisi Firma Yönetimi sayfasından gelir
+$firmaYetki = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'firma-yonetimi.php');
+$firmaDuzenle = !empty($firmaYetki['has_access']) && !empty($firmaYetki['can_edit']);
+$firmaDuzenleScopeIds = $firmaDuzenle ? PageAuth::firmaScopeIds($firmaYetki, $user['firma_id'] ?? null) : [];
+
 $siteAyarlari = $db->fetchOne("SELECT TOP 1 site_ayarlari_site_title FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC");
 $siteTitle = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Portal';
 
@@ -45,16 +50,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && (isset($_GET['indir']) || isset($_GE
     } else {
         $sablon = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $_GET['sablon_indir']) : null;
         $tam = ($sablon && $sablon['evrak_sablon_dosya_yolu']) ? BelgeHelper::tamYol($sablon['evrak_sablon_dosya_yolu']) : null;
-        $ad = $sablon ? EvrakSablonHelper::dosyaAdi($sablon['evrak_sablon_adi'] . ' (Şablon)', []) . '.docx' : '';
+        $ad = $sablon ? EvrakSablonHelper::dosyaAdi($sablon['evrak_sablon_adi'] . ' (Şablon)', []) . '.' . strtolower(pathinfo($sablon['evrak_sablon_dosya_yolu'], PATHINFO_EXTENSION)) : '';
     }
     if ($tam === null) {
         http_response_code(404);
         header('Content-Type: text/plain; charset=UTF-8');
         exit('Dosya bulunamadı veya erişim yetkiniz yok.');
     }
-    $mime = strtolower(pathinfo($ad, PATHINFO_EXTENSION)) === 'zip'
-        ? 'application/zip'
-        : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    $mimeler = [
+        'zip'  => 'application/zip',
+        'pdf'  => 'application/pdf',
+        'doc'  => 'application/msword',
+        'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ];
+    $mime = $mimeler[strtolower(pathinfo($ad, PATHINFO_EXTENSION))] ?? 'application/octet-stream';
     EvrakSetServis::gonder($tam, $ad, $mime);
 }
 
@@ -90,7 +99,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
                 $cozum = EvrakSetServis::firmaDegerleri($db, $firmaId);
-                echo json_encode(['success' => true, 'data' => ['firma' => $cozum['firma'], 'detay' => $cozum['detay']]]);
+                echo json_encode(['success' => true, 'data' => [
+                    'firma' => $cozum['firma'],
+                    'detay' => $cozum['detay'],
+                    'duzenlenebilir' => $firmaDuzenle && EvrakSetServis::kapsamda($firmaDuzenleScopeIds, $firmaId),
+                ]]);
+                break;
+
+            case 'iller':
+                echo json_encode(['success' => true, 'data' => EvrakSetServis::iller($db)]);
+                break;
+
+            case 'firma_bilgi_kaydet':
+                echo json_encode($firmaDuzenle
+                    ? EvrakSetServis::firmaBilgiKaydet($db, $firmaDuzenleScopeIds, $user['kullanici_id'], $_POST)
+                    : ['success' => false, 'message' => 'Firma bilgilerini düzenleme yetkiniz yok.']);
                 break;
 
             case 'hazirla':
@@ -257,8 +280,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             <div class="col-lg-7">
                                                 <label class="form-label d-flex justify-content-between">
                                                     <span>Firma Bilgileri</span>
-                                                    <a href="/Admin/firma-yonetimi" target="_blank" class="small" id="firmaDuzenleLink">
-                                                        <i class="bi bi-box-arrow-up-right"></i> Firma Yönetimi'nde düzenle
+                                                    <a href="#" class="small d-none" id="firmaDuzenleLink">
+                                                        <i class="bi bi-pencil-square"></i> Firma bilgilerini düzenle
                                                     </a>
                                                 </label>
                                                 <div id="firmaBilgiBos" class="text-muted border rounded p-3">
@@ -281,9 +304,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                     <div class="card-footer d-flex align-items-center gap-3">
                                         <button type="submit" class="btn btn-primary" id="hazirlaBtn">
-                                            <i class="bi bi-download"></i> Hazırla ve İndir
+                                            <i class="bi bi-magic"></i> Seti Hazırla
                                         </button>
-                                        <small class="text-muted" id="hazirlaBilgi">Tek evrak DOCX, birden fazla evrak ZIP olarak iner.</small>
+                                        <small class="text-muted" id="hazirlaBilgi">Hazırlanınca herkese açık indirme linki verilir; birden fazla evrak ZIP olur.</small>
                                     </div>
                                 </form>
                             </div>
@@ -410,6 +433,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php include __DIR__ . '/../includes/footer.php'; ?>
     </div>
 
+    <?php if ($firmaDuzenle): ?>
+    <!-- Firma Bilgileri Modal -->
+    <div class="modal fade" id="firmaBilgiModal" tabindex="-1" aria-labelledby="firmaBilgiModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="firmaBilgiModalLabel">Firma Bilgileri</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <form id="firmaBilgiForm" novalidate>
+                    <div class="modal-body">
+                        <input type="hidden" name="firma_id" id="fb_firma_id" value="">
+                        <div class="row g-3" id="firmaBilgiAlanlari"></div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> İptal</button>
+                        <button type="submit" class="btn btn-primary" id="firmaBilgiKaydetBtn"><i class="bi bi-save"></i> Kaydet</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <?php if ($sablonYonetimi): ?>
     <!-- Şablon Modal -->
     <div class="modal fade" id="sablonModal" tabindex="-1" aria-labelledby="sablonModalLabel" aria-hidden="true">
@@ -445,9 +492,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <input type="number" class="form-control" id="evrak_sablon_sira_no" name="evrak_sablon_sira_no" value="0" min="0" max="9999">
                             </div>
                             <div class="col-md-12">
-                                <label for="sablon_dosya" class="form-label">Şablon Dosyası (DOCX) <span class="text-danger" id="sablonDosyaZorunlu">*</span></label>
-                                <input type="file" class="form-control" id="sablon_dosya" name="sablon_dosya" accept=".docx">
-                                <small class="text-muted" id="sablonDosyaYardim">En fazla <?= EvrakSetServis::SABLON_MAX_MB ?> MB. Tanımsız <code>{{değişken}}</code> içeren dosya kabul edilmez.</small>
+                                <label for="evrak_sablon_klasor" class="form-label">ZIP İçindeki Klasör</label>
+                                <input type="text" class="form-control" id="evrak_sablon_klasor" name="evrak_sablon_klasor" maxlength="200" placeholder="Aydınlatma - Açık Rıza/Çalışanlar">
+                                <small class="text-muted">Alt klasör için <code>/</code> kullanın. Boş bırakılırsa ZIP'in köküne eklenir.</small>
+                            </div>
+                            <div class="col-md-12">
+                                <label for="sablon_dosya" class="form-label">Şablon Dosyası (DOCX, DOC, PDF) <span class="text-danger" id="sablonDosyaZorunlu">*</span></label>
+                                <input type="file" class="form-control" id="sablon_dosya" name="sablon_dosya" accept=".docx,.doc,.pdf">
+                                <small class="text-muted" id="sablonDosyaYardim">En fazla <?= EvrakSetServis::SABLON_MAX_MB ?> MB. DOCX'te tanımsız <code>{{değişken}}</code> kabul edilmez; DOC ve PDF doldurulmadan olduğu gibi eklenir.</small>
                             </div>
                             <div class="col-md-12">
                                 <div class="form-check form-switch">
@@ -482,12 +534,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             canAdd: <?= $permissions['can_add'] ? 'true' : 'false' ?>,
             canEdit: <?= $permissions['can_edit'] ? 'true' : 'false' ?>,
             canDelete: <?= $permissions['can_delete'] ? 'true' : 'false' ?>,
-            sablon: <?= $sablonYonetimi ? 'true' : 'false' ?>
+            sablon: <?= $sablonYonetimi ? 'true' : 'false' ?>,
+            firmaDuzenle: <?= $firmaDuzenle ? 'true' : 'false' ?>
         };
         const KAYNAK_ETIKET = { firma: 'Firma Yönetimi', form: 'Bu sayfada girilir' };
 
-        let dataTable, sablonTable, sablonModal;
-        let degiskenler = [], sablonlar = [], firmaDetay = [];
+        let dataTable, sablonTable, sablonModal, firmaBilgiModal;
+        let degiskenler = [], sablonlar = [], firmaDetay = [], firmaKayit = null, iller = null;
         let currentfilters = {};
 
         function escapeHtml(text) {
@@ -537,12 +590,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     { data: 'sablonlar', orderable: false, render: v => (v || []).map(s => `<span class="badge text-bg-secondary me-1">${escapeHtml(s.adi)}</span>`).join('') },
                     { data: 'evrak_set_dosya_boyut', render: (v, t, r) => {
                         const zip = /\.zip$/i.test(r.evrak_set_dosya_adi);
-                        return `<i class="bi ${zip ? 'bi-file-earmark-zip' : 'bi-file-earmark-word'} me-1"></i>${escapeHtml(r.evrak_set_dosya_adi)}<br><small class="text-muted">${formatBoyut(v)}</small>`;
+                        let durum = r.paylasim_kodu
+                            ? '<span class="badge text-bg-success me-1"><i class="bi bi-link-45deg"></i> Aktif link</span>'
+                            : '<span class="badge text-bg-light border me-1">Arşiv</span>';
+                        if (r.firma_belge_id) {
+                            durum += '<span class="badge text-bg-light border me-1"><i class="bi bi-folder-check"></i> Firma Belgeleri</span>';
+                        }
+                        if ((r.degisen_alanlar || []).length) {
+                            durum += `<br><span class="badge text-bg-warning mt-1" title="${escapeHtml(r.degisen_alanlar.join(', '))}"><i class="bi bi-exclamation-triangle"></i> Güncel değil: ${escapeHtml(r.degisen_alanlar.join(', '))}</span>`;
+                            if (permissions.canAdd) {
+                                durum += ` <a href="#" class="small" onclick="yenidenHazirla(${r.firma_id}, ${escapeHtml(JSON.stringify((r.sablonlar || []).map(s => s.id)))}); return false;">Yeniden hazırla</a>`;
+                            }
+                        }
+                        return `<i class="bi ${zip ? 'bi-file-earmark-zip' : 'bi-file-earmark-word'} me-1"></i>${escapeHtml(r.evrak_set_dosya_adi)}<br><small class="text-muted">${formatBoyut(v)}</small><br>${durum}`;
                     }},
                     { data: 'olusturan', orderable: false, render: v => escapeHtml(v || '-') },
                     { data: 'tarih', render: v => formatDate(v) },
                     { data: 'evrak_set_id', orderable: false, className: 'text-nowrap', render: (v, t, r) => {
                         let h = `<a class="btn btn-sm btn-success" href="?indir=${v}" title="İndir"><i class="bi bi-download"></i></a> `;
+                        if (r.paylasim_kodu) {
+                            h += `<button class="btn btn-sm btn-info" onclick="linkKopyala('${escapeHtml(r.paylasim_kodu)}')" title="Herkese açık indirme linkini kopyala"><i class="bi bi-link-45deg"></i></button> `;
+                        }
                         if (permissions.canAdd) {
                             h += `<button class="btn btn-sm btn-primary" onclick="yenidenHazirla(${r.firma_id}, ${escapeHtml(JSON.stringify((r.sablonlar || []).map(s => s.id)))})" title="Aynı evraklarla yeniden hazırla"><i class="bi bi-arrow-repeat"></i></button> `;
                         }
@@ -566,6 +634,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#sablonForm').on('submit', function(e) { e.preventDefault(); sablonKaydet(); });
             }
             $('button[data-bs-target="#tabHazirla"]').on('shown.bs.tab', () => dataTable.columns.adjust());
+
+            if (permissions.firmaDuzenle) {
+                firmaBilgiModal = new bootstrap.Modal(document.getElementById('firmaBilgiModal'));
+                $('#firmaDuzenleLink').on('click', function(e) { e.preventDefault(); firmaBilgiAc(); });
+                $('#firmaBilgiForm').on('submit', function(e) { e.preventDefault(); firmaBilgiKaydet(); });
+            }
 
             loadFirmalar();
             loadTanimlar();
@@ -694,6 +768,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         function firmaBilgiYukle(firmaId) {
             firmaDetay = [];
+            firmaKayit = null;
+            $('#firmaDuzenleLink').addClass('d-none');
             if (!firmaId) {
                 $('#firmaBilgiTablo').addClass('d-none');
                 $('#firmaBilgiBos').removeClass('d-none');
@@ -702,7 +778,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $.post('', { action: 'firma_bilgi', firma_id: firmaId }, function(r) {
                 if (!r.success) { showToast(r.message, 'error'); return; }
+                firmaKayit = r.data.firma;
                 firmaDetay = r.data.detay.filter(d => d.kaynak === 'firma');
+                $('#firmaDuzenleLink').toggleClass('d-none', !(permissions.firmaDuzenle && r.data.duzenlenebilir));
                 $('#firmaBilgiTablo tbody').html(firmaDetay.map(d => `
                     <tr data-kod="${escapeHtml(d.kod)}">
                         <td>${escapeHtml(d.etiket)}</td>
@@ -712,6 +790,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#firmaBilgiTablo').removeClass('d-none');
                 eksikleriIsaretle();
             }, 'json');
+        }
+
+        /* ---------------- Firma bilgileri modalı ---------------- */
+        function firmaBilgiAc() {
+            if (!firmaKayit) return;
+            const alanlar = firmaDetay.filter(d => d.alan);
+            if (!alanlar.length) { showToast('Düzenlenebilir alan yok', 'warning'); return; }
+            const ilGerekli = alanlar.some(d => d.tip === 'il');
+            if (ilGerekli && iller === null) {
+                $.post('', { action: 'iller' }, function(r) {
+                    if (!r.success) { showToast(r.message || 'İller yüklenemedi', 'error'); return; }
+                    iller = r.data;
+                    firmaBilgiAc();
+                }, 'json');
+                return;
+            }
+
+            $('#fb_firma_id').val(firmaKayit.firma_id);
+            $('#firmaBilgiModalLabel').text('Firma Bilgileri - ' + firmaKayit.firma_adi);
+            const $alanlar = $('#firmaBilgiAlanlari').empty();
+            alanlar.forEach(d => {
+                const id = 'fb_' + d.alan;
+                const ad = `alan[${escapeHtml(d.alan)}]`;
+                const etiket = `<label class="form-label" for="${id}">${escapeHtml(d.etiket)}${d.zorunlu == 1 ? ' <span class="text-danger">*</span>' : ''}</label>`;
+                const max = d.max ? ` maxlength="${parseInt(d.max, 10)}"` : '';
+                let girdi;
+                if (d.tip === 'il') {
+                    girdi = `<select class="form-select" id="${id}" name="${ad}" style="width: 100%;"><option value=""></option>` +
+                        iller.map(il => `<option value="${il.il_id}"${String(il.il_id) === String(firmaKayit.firma_il_id) ? ' selected' : ''}>${escapeHtml(il.il_adi)}</option>`).join('') +
+                        `</select>`;
+                } else if (d.tip === 'uzun') {
+                    girdi = `<textarea class="form-control" id="${id}" name="${ad}" rows="2"${max}>${escapeHtml(d.deger)}</textarea>`;
+                } else {
+                    const tip = d.tip === 'eposta' ? 'email' : 'text';
+                    const ekler = d.tip === 'vkn' ? ' inputmode="numeric" placeholder="10 veya 11 haneli"' : '';
+                    girdi = `<input type="${tip}" class="form-control" id="${id}" name="${ad}" value="${escapeHtml(d.deger)}"${max}${ekler}>`;
+                }
+                const genis = (d.tip === 'uzun' || (d.max && d.max >= 300)) ? 'col-md-12' : 'col-md-6';
+                $alanlar.append(`<div class="${genis}">${etiket}${girdi}</div>`);
+            });
+            $alanlar.find('select').select2({ theme: 'bootstrap-5', width: '100%', placeholder: 'Seçiniz...', allowClear: true, dropdownParent: $('#firmaBilgiModal') });
+            firmaBilgiModal.show();
+        }
+
+        function firmaBilgiKaydet() {
+            const $btn = $('#firmaBilgiKaydetBtn').prop('disabled', true);
+            $.post('', $('#firmaBilgiForm').serialize() + '&action=firma_bilgi_kaydet', function(r) {
+                if (r.success) {
+                    showToast(r.message, 'success');
+                    if (r.uyari) showToast(r.uyari, 'warning');
+                    firmaBilgiModal.hide();
+                    firmaBilgiYukle($('#firma_id').val());
+                    dataTable.ajax.reload(null, false);
+                } else {
+                    showToast(r.message, 'error');
+                }
+            }, 'json')
+                .fail(() => showToast('Kayıt sırasında hata oluştu', 'error'))
+                .always(() => $btn.prop('disabled', false));
         }
 
         // Seçili şablonlarda kullanılan zorunlu ama boş alanları işaretler
@@ -738,8 +875,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             });
 
             const sayi = seciliIdler.length;
-            let bilgi = sayi === 0 ? 'Evrak seçin.' : (sayi === 1 ? '1 evrak DOCX olarak iner.' : `${sayi} evrak ZIP olarak iner.`);
-            if (eksik) bilgi = `<span class="text-danger"><i class="bi bi-exclamation-triangle"></i> ${eksik} zorunlu bilgi eksik. Firma Yönetimi'nden tamamlayın.</span>`;
+            let bilgi = sayi === 0 ? 'Evrak seçin.' : (sayi === 1 ? '1 evrak hazırlanacak, link verilecek.' : `${sayi} evrak tek ZIP olarak hazırlanacak, link verilecek.`);
+            if (eksik) bilgi = `<span class="text-danger"><i class="bi bi-exclamation-triangle"></i> ${eksik} zorunlu bilgi eksik. ${permissions.firmaDuzenle ? '"Firma bilgilerini düzenle" bağlantısından' : "Firma Yönetimi'nden"} tamamlayın.</span>`;
             $('#hazirlaBilgi').html(bilgi);
             $('#hazirlaBtn').prop('disabled', sayi === 0 || eksik > 0 || !$('#firma_id').val());
         }
@@ -754,7 +891,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 success: function(r) {
                     if (r.success) {
                         showToast(r.message, 'success');
-                        window.location.href = '?indir=' + r.evrak_set_id;
+                        paylasimGoster(r.paylasim_kodu, r.evrak_set_id, r.link_devralindi);
                         dataTable.ajax.reload(null, false);
                         loadStats();
                         loadTanimlar();
@@ -764,9 +901,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 },
                 error: function() { showToast('Evrak hazırlanırken hata oluştu', 'error'); },
                 complete: function() {
-                    $btn.html('<i class="bi bi-download"></i> Hazırla ve İndir');
+                    $btn.html('<i class="bi bi-magic"></i> Seti Hazırla');
                     eksikleriIsaretle();
                 }
+            });
+        }
+
+        /* ---------------- Herkese açık indirme linki ---------------- */
+        function paylasimUrl(kod) {
+            return window.location.origin + '/evrak/' + kod;
+        }
+
+        function linkKopyala(kod) {
+            const url = paylasimUrl(kod);
+            const kopyalandi = () => showToast('İndirme linki kopyalandı', 'success');
+            if (navigator.clipboard && window.isSecureContext) {
+                navigator.clipboard.writeText(url).then(kopyalandi, () => paylasimGoster(kod));
+            } else {
+                paylasimGoster(kod);
+            }
+        }
+
+        function paylasimGoster(kod, setId, devralindi) {
+            if (!kod) {
+                if (setId) window.location.href = '?indir=' + setId;
+                return;
+            }
+            const url = paylasimUrl(kod);
+            Swal.fire({
+                icon: 'success',
+                title: 'Evrak seti hazır',
+                html: `<p class="mb-2">Bu linke sahip herkes, giriş yapmadan seti indirebilir. Set silinene kadar geçerlidir.${devralindi ? '<br><strong>Firmanın önceki linki değişmedi; artık bu güncel seti indirir.</strong>' : ''}</p>
+                       <input type="text" class="form-control" id="paylasimLinki" value="${escapeHtml(url)}" readonly>`,
+                showCancelButton: true,
+                showDenyButton: !!setId,
+                confirmButtonText: '<i class="bi bi-clipboard"></i> Linki Kopyala',
+                denyButtonText: '<i class="bi bi-download"></i> İndir',
+                cancelButtonText: 'Kapat',
+                didOpen: () => document.getElementById('paylasimLinki').select(),
+                preConfirm: () => {
+                    const $i = document.getElementById('paylasimLinki');
+                    $i.select();
+                    return (navigator.clipboard && window.isSecureContext ? navigator.clipboard.writeText(url) : Promise.resolve(document.execCommand('copy')))
+                        .then(() => showToast('İndirme linki kopyalandı', 'success'))
+                        .catch(() => Swal.showValidationMessage('Kopyalanamadı, linki elle seçip kopyalayın'));
+                }
+            }).then(res => {
+                if (res.isDenied && setId) window.location.href = '?indir=' + setId;
             });
         }
 
@@ -802,7 +983,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (permissions.canDelete && s.Durum == 1) islem += `<button class="btn btn-sm btn-danger" onclick="sablonSil(${s.evrak_sablon_id})" title="Pasife al"><i class="bi bi-slash-circle"></i></button>`;
                 sablonTable.row.add([
                     s.evrak_sablon_sira_no,
-                    `<strong>${escapeHtml(s.evrak_sablon_adi)}</strong><br><small class="text-muted">${escapeHtml(s.evrak_sablon_kod)}${s.dosya_var == 1 ? ' · ' + formatBoyut(s.dosya_boyut) : ' · <span class="text-danger">dosya yok</span>'}</small>`,
+                    `<strong>${escapeHtml(s.evrak_sablon_adi)}</strong><br><small class="text-muted">${escapeHtml(s.evrak_sablon_kod)}${s.dosya_var == 1 ? ' · ' + escapeHtml((s.uzanti || '').toUpperCase()) + ' · ' + formatBoyut(s.dosya_boyut) : ' · <span class="text-danger">dosya yok</span>'}${s.evrak_sablon_klasor ? `<br><i class="bi bi-folder2"></i> ${escapeHtml(s.evrak_sablon_klasor)}` : ''}</small>`,
                     (s.degiskenler || []).map(degiskenRozet).join(' ') || '<span class="text-muted">-</span>',
                     escapeHtml(s.evrak_sablon_cikti_adi),
                     `${s.kullanim} set`,
@@ -831,6 +1012,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#evrak_sablon_kod').val(s.evrak_sablon_kod);
                 $('#evrak_sablon_aciklama').val(s.evrak_sablon_aciklama || '');
                 $('#evrak_sablon_cikti_adi').val(s.evrak_sablon_cikti_adi);
+                $('#evrak_sablon_klasor').val(s.evrak_sablon_klasor || '');
                 $('#evrak_sablon_sira_no').val(s.evrak_sablon_sira_no);
                 $('#sablon_durum').prop('checked', s.Durum == 1);
                 $('#sablonDosyaZorunlu').addClass('d-none');
