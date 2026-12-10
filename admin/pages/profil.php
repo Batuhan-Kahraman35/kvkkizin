@@ -103,7 +103,85 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             exit;
         }
-        
+
+        // Authenticator: başka kullanıcı adına bakılırken (impersonate) değiştirilemez
+        if (in_array($action, ['totp_baslat', 'totp_etkinlestir', 'totp_kaldir'], true) && Auth::isImpersonating()) {
+            echo json_encode(['success' => false, 'message' => 'Başka kullanıcı adına görüntülerken Authenticator ayarı değiştirilemez.']);
+            exit;
+        }
+
+        $totpDurum = $db->fetchOne("
+            SELECT kullanici_totp_aktif, kullanici_totp_secret, kullanici_totp_son_adim
+            FROM kullanicilar WHERE kullanici_id = ?
+        ", [$user['id']]);
+
+        // Kurulum başlat: anahtar yalnız oturumda tutulur, ilk kod doğrulanınca DB'ye yazılır
+        if ($action === 'totp_baslat') {
+            if ((int)($totpDurum['kullanici_totp_aktif'] ?? 0) === 1) {
+                echo json_encode(['success' => false, 'message' => 'Authenticator zaten etkin.']);
+                exit;
+            }
+
+            $anahtar = Totp::anahtarUret();
+            $_SESSION['totp_kurulum'] = ['anahtar' => $anahtar, 'zaman' => time()];
+
+            echo json_encode([
+                'success' => true,
+                'uri'     => Totp::otpauthUri($anahtar, $user['email'], $siteTitle),
+                'anahtar' => Totp::anahtarGoster($anahtar),
+            ]);
+            exit;
+        }
+
+        if ($action === 'totp_etkinlestir') {
+            $kurulum = $_SESSION['totp_kurulum'] ?? null;
+            if (!$kurulum || time() - (int)$kurulum['zaman'] > 600) {
+                unset($_SESSION['totp_kurulum']);
+                echo json_encode(['success' => false, 'message' => 'Kurulum süresi doldu. Lütfen yeniden başlatın.']);
+                exit;
+            }
+
+            $adim = Totp::dogrula($kurulum['anahtar'], $_POST['kod'] ?? '');
+            if ($adim === false) {
+                echo json_encode(['success' => false, 'message' => 'Kod hatalı. Uygulamadaki güncel kodu girin.']);
+                exit;
+            }
+
+            $db->execute("
+                UPDATE kullanicilar
+                SET kullanici_totp_secret = ?, kullanici_totp_aktif = 1, kullanici_totp_son_adim = ?,
+                    kullanici_guncelleme_tarihi = GETDATE()
+                WHERE kullanici_id = ?
+            ", [$kurulum['anahtar'], $adim, $user['id']]);
+
+            unset($_SESSION['totp_kurulum']);
+            echo json_encode(['success' => true, 'message' => 'Authenticator etkinleştirildi. Sonraki girişlerinizde SMS yerine uygulamadaki kod istenecek.']);
+            exit;
+        }
+
+        if ($action === 'totp_kaldir') {
+            if ((int)($totpDurum['kullanici_totp_aktif'] ?? 0) !== 1 || empty($totpDurum['kullanici_totp_secret'])) {
+                echo json_encode(['success' => false, 'message' => 'Authenticator etkin değil.']);
+                exit;
+            }
+
+            $sonAdim = $totpDurum['kullanici_totp_son_adim'] !== null ? (int)$totpDurum['kullanici_totp_son_adim'] : null;
+            if (Totp::dogrula($totpDurum['kullanici_totp_secret'], $_POST['kod'] ?? '', $sonAdim) === false) {
+                echo json_encode(['success' => false, 'message' => 'Kod hatalı. Uygulamadaki güncel kodu girin.']);
+                exit;
+            }
+
+            $db->execute("
+                UPDATE kullanicilar
+                SET kullanici_totp_secret = NULL, kullanici_totp_aktif = 0, kullanici_totp_son_adim = NULL,
+                    kullanici_guncelleme_tarihi = GETDATE()
+                WHERE kullanici_id = ?
+            ", [$user['id']]);
+
+            echo json_encode(['success' => true, 'message' => 'Authenticator kaldırıldı. Girişte yeniden SMS kodu istenecek.']);
+            exit;
+        }
+
     } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Bir hata oluştu: ' . $e->getMessage()]);
         exit;
@@ -112,13 +190,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 // Kullanıcı bilgilerini çek
 $userInfo = $db->fetchOne("
-    SELECT kullanici_id, kullanici_ad, kullanici_soyad, kullanici_email, kullanici_telefon, kullanici_olusturma_tarihi, kullanici_son_giris_tarihi
+    SELECT kullanici_id, kullanici_ad, kullanici_soyad, kullanici_email, kullanici_telefon, kullanici_olusturma_tarihi, kullanici_son_giris_tarihi,
+           kullanici_totp_aktif
     FROM kullanicilar WHERE kullanici_id = ?
 ", [$user['id']]);
 
 if (!$userInfo) {
     die('Kullanıcı bilgileri bulunamadı.');
 }
+
+$totpAktif = (int)($userInfo['kullanici_totp_aktif'] ?? 0) === 1;
+$ikiFaktorAcik = (int)($db->fetchOne("SELECT TOP 1 site_ayarlari_two_factor_enabled FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC")['site_ayarlari_two_factor_enabled'] ?? 0) === 1;
 ?>
 <!DOCTYPE html>
 <html lang="tr">
@@ -226,6 +308,74 @@ if (!$userInfo) {
                                 </form>
                             </div>
                         </div>
+
+                        <!-- İki Adımlı Doğrulama (Authenticator) -->
+                        <div class="col-md-6">
+                            <div class="card card-success card-outline">
+                                <div class="card-header">
+                                    <h3 class="card-title"><i class="bi bi-phone"></i> İki Adımlı Doğrulama (Authenticator)</h3>
+                                    <div class="card-tools">
+                                        <?php if ($totpAktif): ?>
+                                            <span class="badge text-bg-success"><i class="bi bi-check-circle"></i> Etkin</span>
+                                        <?php else: ?>
+                                            <span class="badge text-bg-secondary">Etkin değil</span>
+                                        <?php endif; ?>
+                                    </div>
+                                </div>
+                                <div class="card-body">
+                                    <?php if (!$ikiFaktorAcik): ?>
+                                    <div class="alert alert-info py-2">
+                                        <i class="bi bi-info-circle"></i> Sistemde iki adımlı doğrulama şu an kapalı; Authenticator girişte istenmez.
+                                    </div>
+                                    <?php endif; ?>
+
+                                    <?php if ($totpAktif): ?>
+                                        <p class="mb-3">Girişte SMS yerine Google Authenticator (veya uyumlu uygulama) kodunuz istenir.</p>
+                                        <form id="totpKaldirForm" class="row g-2 align-items-end">
+                                            <div class="col-sm-6">
+                                                <label for="totpKaldirKod" class="form-label">Kaldırmak için güncel kod</label>
+                                                <input type="text" class="form-control" id="totpKaldirKod" name="kod" inputmode="numeric" autocomplete="one-time-code" maxlength="<?= Totp::HANE ?>" required>
+                                            </div>
+                                            <div class="col-sm-6">
+                                                <button type="submit" class="btn btn-outline-danger w-100">
+                                                    <i class="bi bi-x-circle"></i> Authenticator'ı Kaldır
+                                                </button>
+                                            </div>
+                                        </form>
+                                    <?php else: ?>
+                                        <p class="mb-3">Etkinleştirirseniz girişte SMS yerine Google Authenticator (veya uyumlu uygulama) kodunuz istenir.</p>
+                                        <button type="button" class="btn btn-success" id="btnTotpBaslat">
+                                            <i class="bi bi-qr-code"></i> Etkinleştir
+                                        </button>
+
+                                        <div id="totpKurulum" class="d-none">
+                                            <ol class="ps-3 mb-3">
+                                                <li>Authenticator uygulamasında <strong>+</strong> ile bu QR kodu okutun.</li>
+                                                <li>Uygulamada görünen <?= Totp::HANE ?> haneli kodu aşağıya girin.</li>
+                                            </ol>
+                                            <div class="text-center mb-2">
+                                                <div id="totpQr" class="d-inline-block bg-white p-2 border rounded"></div>
+                                            </div>
+                                            <p class="text-center small text-muted mb-3">
+                                                QR okutamıyorsanız anahtarı elle girin:<br>
+                                                <code id="totpAnahtar" class="fs-6 user-select-all"></code>
+                                            </p>
+                                            <form id="totpEtkinlestirForm" class="row g-2 align-items-end">
+                                                <div class="col-sm-6">
+                                                    <label for="totpKod" class="form-label">Doğrulama kodu</label>
+                                                    <input type="text" class="form-control" id="totpKod" name="kod" inputmode="numeric" autocomplete="one-time-code" maxlength="<?= Totp::HANE ?>" required>
+                                                </div>
+                                                <div class="col-sm-6">
+                                                    <button type="submit" class="btn btn-success w-100">
+                                                        <i class="bi bi-check2-circle"></i> Doğrula ve Etkinleştir
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </div>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -239,6 +389,7 @@ if (!$userInfo) {
     <script src="/admin/assets/js/adminlte.min.js"></script>
     
     <script src="/admin/assets/js/custom.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" crossorigin="anonymous"></script>
     <script>
         // Profil Güncelleme
         document.getElementById('profileForm').addEventListener('submit', async function(e) {
@@ -287,6 +438,69 @@ if (!$userInfo) {
                 showToast('Bir hata oluştu: ' + error.message, 'error');
             }
         });
+
+        // Authenticator
+        async function totpIstek(action, kod) {
+            const formData = new FormData();
+            formData.append('action', action);
+            if (kod !== undefined) formData.append('kod', kod);
+            const response = await fetch('', { method: 'POST', body: formData });
+            return response.json();
+        }
+
+        document.querySelectorAll('#totpKod, #totpKaldirKod').forEach(function(alan) {
+            alan.addEventListener('input', function() { this.value = this.value.replace(/\D/g, ''); });
+        });
+
+        const btnTotpBaslat = document.getElementById('btnTotpBaslat');
+        if (btnTotpBaslat) {
+            btnTotpBaslat.addEventListener('click', async function() {
+                try {
+                    const result = await totpIstek('totp_baslat');
+                    if (!result.success) {
+                        showToast(result.message, 'error');
+                        return;
+                    }
+                    // QR tarayıcıda üretilir; anahtar dış servise gönderilmez
+                    const qr = qrcode(0, 'M');
+                    qr.addData(result.uri);
+                    qr.make();
+                    document.getElementById('totpQr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2 });
+                    document.getElementById('totpAnahtar').textContent = result.anahtar;
+                    document.getElementById('totpKurulum').classList.remove('d-none');
+                    this.classList.add('d-none');
+                    document.getElementById('totpKod').focus();
+                } catch (error) {
+                    showToast('Bir hata oluştu: ' + error.message, 'error');
+                }
+            });
+
+            document.getElementById('totpEtkinlestirForm').addEventListener('submit', async function(e) {
+                e.preventDefault();
+                try {
+                    const result = await totpIstek('totp_etkinlestir', document.getElementById('totpKod').value);
+                    showToast(result.message, result.success ? 'success' : 'error');
+                    if (result.success) setTimeout(() => location.reload(), 1500);
+                } catch (error) {
+                    showToast('Bir hata oluştu: ' + error.message, 'error');
+                }
+            });
+        }
+
+        const totpKaldirForm = document.getElementById('totpKaldirForm');
+        if (totpKaldirForm) {
+            totpKaldirForm.addEventListener('submit', async function(e) {
+                e.preventDefault();
+                if (!confirm('Authenticator kaldırılsın mı? Girişte yeniden SMS kodu istenecek.')) return;
+                try {
+                    const result = await totpIstek('totp_kaldir', document.getElementById('totpKaldirKod').value);
+                    showToast(result.message, result.success ? 'success' : 'error');
+                    if (result.success) setTimeout(() => location.reload(), 1500);
+                } catch (error) {
+                    showToast('Bir hata oluştu: ' + error.message, 'error');
+                }
+            });
+        }
     </script>
 </body>
 </html>

@@ -218,6 +218,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     k.kullanici_firma_id,
                     k.kullanici_tc_kimlik_no,
                     k.kullanici_sifre_degistirmeli,
+                    k.kullanici_totp_aktif,
                     CONVERT(VARCHAR(10), k.kullanici_dogum_tarihi, 120) as kullanici_dogum_tarihi,
                     d.departman_adi,
                     f.firma_adi,
@@ -230,7 +231,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 WHERE $whereClause
                 ORDER BY k.kullanici_ad, k.kullanici_soyad
             ", $params);
-            
+
             echo json_encode(['success' => true, 'data' => $kullanicilar]);
             exit;
         }
@@ -456,6 +457,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'durum' => $durum,
                 'message' => $durum === 1 ? 'Personel aktif edildi' : 'Personel pasife alındı'
             ]);
+            exit;
+        }
+
+        if ($action === 'totp_sifirla') {
+            // Telefonunu kaybeden kullanıcı için Authenticator kaldırılır; sonraki girişte SMS istenir
+            if (!$pagePermissions['can_edit']) {
+                throw new Exception('Düzenleme yetkiniz bulunmamaktadır.');
+            }
+
+            $id = intval($_POST['id'] ?? 0);
+            if ($id <= 0) {
+                throw new Exception('Geçersiz kullanıcı');
+            }
+            if (!$kullaniciKapsamdaMi($id)) {
+                throw new Exception('Bu kullanıcı için yetkiniz yok.');
+            }
+
+            $db->update('kullanicilar', [
+                'kullanici_totp_secret'       => null,
+                'kullanici_totp_aktif'        => 0,
+                'kullanici_totp_son_adim'     => null,
+                'kullanici_guncelleme_tarihi' => date('Y-m-d H:i:s'),
+                'kullanici_guncelleyen_id'    => $_SESSION['user_id'] ?? null,
+            ], ['kullanici_id' => $id]);
+
+            echo json_encode(['success' => true, 'message' => 'Authenticator sıfırlandı. Kullanıcı sonraki girişte SMS kodu ile doğrulanacak.']);
             exit;
         }
 
@@ -1179,6 +1206,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <i class="bi bi-clipboard"></i>
                                     </button> `;
                                 }
+                                if (data.kullanici_totp_aktif == 1) {
+                                    buttons += `<button class="btn btn-sm btn-outline-dark" onclick="totpSifirla(${data.kullanici_id}, '${adSoyad}')" title="Authenticator'ı sıfırla">
+                                        <i class="bi bi-phone-flip"></i>
+                                    </button> `;
+                                }
                             }
 
                             if (permissions.is_admin && data.kullanici_id != CURRENT_USER_ID && data.kullanici_durum == 1) {
@@ -1535,6 +1567,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         });
                     });
             });
+        }
+
+        function totpSifirla(id, adSoyad) {
+            confirmAction(
+                `"${adSoyad}" kullanıcısının Authenticator'ı sıfırlansın mı?`,
+                'Kullanıcı sonraki girişte SMS kodu ile doğrulanır, isterse profilinden yeniden kurar.',
+                function() {
+                    fetch('/Admin/pages/personel-yonetimi.php', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                        body: `action=totp_sifirla&id=${id}`
+                    })
+                    .then(r => r.json())
+                    .then(data => {
+                        if (data.success) {
+                            showSuccess('Sıfırlandı!', data.message);
+                            table.ajax.reload(null, false);
+                        } else {
+                            showError('Hata!', data.message);
+                        }
+                    })
+                    .catch(error => {
+                        showError('Bağlantı Hatası!', 'Sunucuya ulaşılamıyor.');
+                    });
+                }
+            );
         }
 
         function kullaniciSil(id, adSoyad) {

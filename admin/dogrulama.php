@@ -21,6 +21,10 @@ if (!$bekleyen) {
 
 $db = Database::getInstance();
 
+// totp: yalnız Authenticator kodu istenir · sms: telefona gönderilen kod
+$yontem = ($bekleyen['yontem'] ?? 'sms') === 'totp' ? 'totp' : 'sms';
+$hane   = $yontem === 'totp' ? Totp::HANE : Auth::IKI_FAKTOR_HANE;
+
 $siteAyarlari = $db->fetchOne("
     SELECT TOP 1 site_ayarlari_footer_yazi, site_ayarlari_site_title
     FROM dbo.tanim_site_ayarlari
@@ -40,7 +44,7 @@ $success = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $islem = $_POST['islem'] ?? 'dogrula';
 
-    if ($islem === 'tekrar') {
+    if ($islem === 'tekrar' && $yontem === 'sms') {
         $sonuc = Auth::ikiFaktorTekrarGonder($db);
 
         if (!empty($sonuc['bitti'])) {
@@ -58,9 +62,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $kod = preg_replace('/\D/', '', $_POST['kod'] ?? '');
 
         if ($kod === '') {
-            $error = 'Lütfen size gönderilen doğrulama kodunu girin.';
+            $error = $yontem === 'totp'
+                ? 'Lütfen Authenticator uygulamanızdaki kodu girin.'
+                : 'Lütfen size gönderilen doğrulama kodunu girin.';
         } else {
-            $sonuc = Auth::ikiFaktorDogrula($db, $kod);
+            $sonuc = $yontem === 'totp'
+                ? Auth::totpDogrula($db, $kod)
+                : Auth::ikiFaktorDogrula($db, $kod);
 
             if ($sonuc['success']) {
                 if (!empty($_SESSION['sifre_degistirmeli'])) {
@@ -81,8 +89,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // Kalan geçerlilik süresi (saniye)
-$kalanSaniye = max(0, Auth::IKI_FAKTOR_GECERLILIK_SN - (time() - (int)($bekleyen['gonderim'] ?? time())));
-$tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['gonderim'] ?? time())));
+if ($yontem === 'totp') {
+    $kalanSaniye = max(0, Auth::IKI_FAKTOR_TOTP_SURE_SN - (time() - (int)($bekleyen['baslangic'] ?? time())));
+    $tekrarKalan = 0;
+} else {
+    $kalanSaniye = max(0, Auth::IKI_FAKTOR_GECERLILIK_SN - (time() - (int)($bekleyen['gonderim'] ?? time())));
+    $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['gonderim'] ?? time())));
+}
 ?>
 <!DOCTYPE html>
 <html lang="tr">
@@ -115,8 +128,12 @@ $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['go
                 <p class="login-box-msg">
                     <i class="bi bi-shield-lock"></i> İki Faktörlü Doğrulama<br>
                     <small class="text-muted">
-                        <?= htmlspecialchars($bekleyen['telefon_mask'] ?? '') ?> numarasına gönderilen
-                        <?= Auth::IKI_FAKTOR_HANE ?> haneli kodu girin.
+                        <?php if ($yontem === 'totp'): ?>
+                            Authenticator uygulamanızdaki <?= $hane ?> haneli kodu girin.
+                        <?php else: ?>
+                            <?= htmlspecialchars($bekleyen['telefon_mask'] ?? '') ?> numarasına gönderilen
+                            <?= $hane ?> haneli kodu girin.
+                        <?php endif; ?>
                     </small>
                 </p>
 
@@ -145,8 +162,8 @@ $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['go
                             name="kod"
                             inputmode="numeric"
                             autocomplete="one-time-code"
-                            maxlength="<?= Auth::IKI_FAKTOR_HANE ?>"
-                            placeholder="<?= str_repeat('•', Auth::IKI_FAKTOR_HANE) ?>"
+                            maxlength="<?= $hane ?>"
+                            placeholder="<?= str_repeat('•', $hane) ?>"
                             required
                             autofocus
                         >
@@ -165,6 +182,7 @@ $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['go
                     </div>
                 </form>
 
+                <?php if ($yontem === 'sms'): ?>
                 <form method="POST" action="" class="d-grid gap-2 mt-2">
                     <input type="hidden" name="islem" value="tekrar">
                     <button type="submit" class="btn btn-outline-secondary btn-sm" id="btnTekrar" <?= $tekrarKalan > 0 ? 'disabled' : '' ?>>
@@ -172,6 +190,7 @@ $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['go
                         Kodu yeniden gönder<span id="tekrarSayac"><?= $tekrarKalan > 0 ? ' (' . $tekrarKalan . ')' : '' ?></span>
                     </button>
                 </form>
+                <?php endif; ?>
 
                 <div class="text-center mt-3 mb-0">
                     <a href="/admin/logout.php"><i class="bi bi-arrow-left"></i> Giriş ekranına dön</a>
@@ -193,7 +212,7 @@ $tekrarKalan = max(0, Auth::IKI_FAKTOR_TEKRAR_SN - (time() - (int)($bekleyen['go
         const kodAlani = document.getElementById('kod');
         kodAlani.addEventListener('input', function() {
             this.value = this.value.replace(/\D/g, '');
-            if (this.value.length === <?= Auth::IKI_FAKTOR_HANE ?>) {
+            if (this.value.length === <?= $hane ?>) {
                 document.getElementById('dogrulamaForm').submit();
             }
         });

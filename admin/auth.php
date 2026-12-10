@@ -47,6 +47,7 @@ session_start();
 require_once __DIR__ . '/includes/TelefonHelper.php';
 require_once __DIR__ . '/includes/SmsApi.php';
 require_once __DIR__ . '/includes/SozlesmeHelper.php';
+require_once __DIR__ . '/includes/Totp.php';
 
 class Auth {
     private $db;
@@ -62,6 +63,7 @@ class Auth {
     const IKI_FAKTOR_GECERLILIK_SN = 180;  // 3 dakika
     const IKI_FAKTOR_MAX_DENEME    = 5;
     const IKI_FAKTOR_TEKRAR_SN     = 60;   // "yeniden gönder" bekleme süresi
+    const IKI_FAKTOR_TOTP_SURE_SN  = 300;  // Authenticator ekranının açık kalma süresi
 
     /**
      * Firma erişimi kapalı olan kullanıcıya gösterilen mesaj (neden belirtilmez).
@@ -205,7 +207,26 @@ class Auth {
         }
 
         // İki faktörlü doğrulama aktifse oturum henüz açılmaz; SMS kodu istenir
-        if ($ayar && (int)($ayar['site_ayarlari_two_factor_enabled'] ?? 0) === 1) {
+        if ($ayar &&(int)($ayar['site_ayarlari_two_factor_enabled'] ?? 0) === 1) {
+            // Authenticator tanımlıysa yalnız o istenir, SMS gönderilmez
+            if ((int)($user['kullanici_totp_aktif'] ?? 0) === 1 && !empty($user['kullanici_totp_secret'])) {
+                $_SESSION['2fa_bekleyen'] = [
+                    'yontem'       => 'totp',
+                    'kullanici_id' => (int)$user['kullanici_id'],
+                    'email'        => $user['kullanici_email'],
+                    'timeout_dk'   => $timeoutDk,
+                    'deneme'       => 0,
+                    'gonderim'     => time(),
+                    'baslangic'    => time(),
+                ];
+
+                return [
+                    'success'     => false,
+                    'iki_faktor'  => true,
+                    'message'     => 'Authenticator uygulamanızdaki kodu girin.'
+                ];
+            }
+
             $gonderim = self::ikiFaktorKodGonder(
                 $this->db,
                 $user,
@@ -222,6 +243,7 @@ class Auth {
             }
 
             $_SESSION['2fa_bekleyen'] = [
+                'yontem'       => 'sms',
                 'kullanici_id' => (int)$user['kullanici_id'],
                 'email'        => $user['kullanici_email'],
                 'dogrulama_id' => $gonderim['dogrulama_id'],
@@ -338,7 +360,7 @@ class Auth {
      */
     public static function ikiFaktorDogrula($db, string $girilenKod) {
         $bekleyen = $_SESSION['2fa_bekleyen'] ?? null;
-        if (!$bekleyen) {
+        if (!$bekleyen || ($bekleyen['yontem'] ?? 'sms') !== 'sms') {
             return ['success' => false, 'bitti' => true, 'message' => 'Doğrulama oturumu bulunamadı. Lütfen tekrar giriş yapın.'];
         }
 
@@ -419,7 +441,7 @@ class Auth {
      */
     public static function ikiFaktorTekrarGonder($db) {
         $bekleyen = $_SESSION['2fa_bekleyen'] ?? null;
-        if (!$bekleyen) {
+        if (!$bekleyen || ($bekleyen['yontem'] ?? 'sms') !== 'sms') {
             return ['success' => false, 'bitti' => true, 'message' => 'Doğrulama oturumu bulunamadı. Lütfen tekrar giriş yapın.'];
         }
 
@@ -460,6 +482,88 @@ class Auth {
         self::kullaniciLogKaydet($db, '2fa_gonderildi', $user['kullanici_id'], $user['kullanici_email'], 'Kod yeniden gönderildi');
 
         return ['success' => true, 'bitti' => false, 'message' => 'Yeni doğrulama kodu gönderildi.'];
+    }
+
+    /**
+     * Authenticator (TOTP) kodunu doğrular; başarılıysa oturumu açar.
+     * Deneme sayacı oturumda tutulur (SmsLog satırı yoktur).
+     *
+     * @return array ['success' => bool, 'message' => string, 'bitti' => bool]
+     */
+    public static function totpDogrula($db, string $girilenKod) {
+        $bekleyen = $_SESSION['2fa_bekleyen'] ?? null;
+        if (!$bekleyen || ($bekleyen['yontem'] ?? '') !== 'totp') {
+            return ['success' => false, 'bitti' => true, 'message' => 'Doğrulama oturumu bulunamadı. Lütfen tekrar giriş yapın.'];
+        }
+
+        if (time() - (int)($bekleyen['baslangic'] ?? 0) > self::IKI_FAKTOR_TOTP_SURE_SN) {
+            unset($_SESSION['2fa_bekleyen']);
+            self::kullaniciLogKaydet($db, '2fa_basarisiz', $bekleyen['kullanici_id'], $bekleyen['email'], 'Authenticator: doğrulama süresi doldu');
+            return ['success' => false, 'bitti' => true, 'message' => 'Doğrulama süresi doldu. Lütfen tekrar giriş yapın.'];
+        }
+
+        $user = $db->fetchOne("
+            SELECT k.*, f.firma_durum
+            FROM kullanicilar k
+            LEFT JOIN Firmalar f ON f.firma_id = k.kullanici_firma_id
+            WHERE k.kullanici_id = ? AND k.kullanici_durum = 1
+        ", [$bekleyen['kullanici_id']]);
+
+        // Akış sırasında kullanıcı pasife alındı veya Authenticator sıfırlandı
+        if (!$user || (int)($user['kullanici_totp_aktif'] ?? 0) !== 1 || empty($user['kullanici_totp_secret'])) {
+            unset($_SESSION['2fa_bekleyen']);
+            self::kullaniciLogKaydet($db, '2fa_basarisiz', $bekleyen['kullanici_id'], $bekleyen['email'], 'Authenticator: kullanıcı pasif veya Authenticator kaldırılmış');
+            return ['success' => false, 'bitti' => true, 'message' => 'Doğrulama yapılamadı. Lütfen tekrar giriş yapın.'];
+        }
+
+        $sonAdim = $user['kullanici_totp_son_adim'] !== null ? (int)$user['kullanici_totp_son_adim'] : null;
+        $adim = Totp::dogrula($user['kullanici_totp_secret'], $girilenKod, $sonAdim);
+
+        // Aynı kodun paralel isteklerle iki kez kullanılmasını engeller
+        if ($adim !== false) {
+            $kilit = $db->fetchOne("
+                UPDATE Kullanicilar
+                SET kullanici_totp_son_adim = ?
+                OUTPUT inserted.kullanici_id
+                WHERE kullanici_id = ? AND (kullanici_totp_son_adim IS NULL OR kullanici_totp_son_adim < ?)
+            ", [$adim, $user['kullanici_id'], $adim]);
+
+            if (!$kilit) {
+                $adim = false;
+            }
+        }
+
+        if ($adim === false) {
+            $deneme  = (int)($bekleyen['deneme'] ?? 0) + 1;
+            $tukendi = $deneme >= self::IKI_FAKTOR_MAX_DENEME;
+
+            self::kullaniciLogKaydet($db, '2fa_basarisiz', $bekleyen['kullanici_id'], $bekleyen['email'], 'Authenticator: hatalı kod (deneme ' . $deneme . '/' . self::IKI_FAKTOR_MAX_DENEME . ')');
+
+            if ($tukendi) {
+                unset($_SESSION['2fa_bekleyen']);
+                return ['success' => false, 'bitti' => true, 'message' => 'Deneme hakkınız doldu. Lütfen tekrar giriş yapın.'];
+            }
+
+            $_SESSION['2fa_bekleyen']['deneme'] = $deneme;
+            return ['success' => false, 'bitti' => false, 'message' => 'Kod hatalı! Kalan deneme hakkı: ' . (self::IKI_FAKTOR_MAX_DENEME - $deneme)];
+        }
+
+        if (empty($user['kullanici_firma_id']) || (int)($user['firma_durum'] ?? 0) !== 1) {
+            unset($_SESSION['2fa_bekleyen']);
+            self::kullaniciLogKaydet($db, 'giris_basarisiz', $bekleyen['kullanici_id'], $bekleyen['email'], '2FA sonrası kullanıcı veya firma pasif');
+            return ['success' => false, 'bitti' => true, 'message' => self::erisimKapaliMesaj()];
+        }
+
+        if (!self::sozlesmeErisimiVar($db, $user)) {
+            unset($_SESSION['2fa_bekleyen']);
+            self::kullaniciLogKaydet($db, 'giris_basarisiz', $bekleyen['kullanici_id'], $bekleyen['email'], '2FA sonrası firma sözleşmesi geçerli değil (Firma ID: ' . $user['kullanici_firma_id'] . ')');
+            return ['success' => false, 'bitti' => true, 'message' => self::erisimKapaliMesaj()];
+        }
+
+        self::kullaniciLogKaydet($db, '2fa_basarili', $user['kullanici_id'], $user['kullanici_email'], 'Authenticator');
+        self::oturumBaslat($db, $user, (int)($bekleyen['timeout_dk'] ?? 120));
+
+        return ['success' => true, 'bitti' => false, 'message' => 'Giriş başarılı!'];
     }
 
     /**
