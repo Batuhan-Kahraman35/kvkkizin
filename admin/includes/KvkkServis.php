@@ -315,6 +315,80 @@ class KvkkServis {
         return ['draw' => $draw, 'recordsTotal' => $toplam, 'recordsFiltered' => $filtreli, 'data' => $satirlar];
     }
 
+    /**
+     * Excel dışa aktarma: filtreye uyan tüm satırlar ve çoklu ilişkileri dizi olarak.
+     * Satırların açılması (her değer ayrı satır) istemcide yapılır.
+     */
+    public static function envanterDisaAktar($db, $firmaScopeIds, $post) {
+        [$filtreSql, $filtreParams] = self::envanterFiltre($firmaScopeIds, $post);
+
+        $sayi = (int)($db->fetchOne("
+            SELECT COUNT(*) AS sayi FROM dbo.Kvkk_EnvanterKayitlari k
+            INNER JOIN dbo.Kvkk_Faaliyetler fa ON fa.kvkk_faaliyet_id = k.kvkk_kayit_faaliyet_id
+            WHERE $filtreSql
+        ", $filtreParams)['sayi'] ?? 0);
+        if ($sayi > 10000) {
+            return ['success' => false, 'message' => "Filtreye uyan $sayi satır var; en fazla 10.000 satır dışa aktarılabilir. Filtreyi daraltın."];
+        }
+
+        $satirlar = $db->fetchAll("
+            SELECT k.kvkk_kayit_id AS id, f.firma_adi AS firma, d.kvkk_departman_adi AS departman,
+                   fa.kvkk_faaliyet_surec_adi AS surec, fa.kvkk_faaliyet_adi AS faaliyet,
+                   kat.kvkk_secenek_adi AS kategori,
+                   ISNULL(v.kvkk_secenek_adi, k.kvkk_kayit_veri_turu_serbest) AS veri_turu,
+                   k.kvkk_kayit_ozel_nitelikli AS ozel,
+                   k.kvkk_kayit_saklama_suresi AS saklama, k.kvkk_kayit_saklama_dayanak AS saklama_dayanak,
+                   k.kvkk_kayit_imha_sorumlu AS imha_sorumlu,
+                   k.kvkk_kayit_yurtdisi AS yurtdisi,
+                   du.kvkk_secenek_adi AS durum
+            FROM dbo.Kvkk_EnvanterKayitlari k
+            INNER JOIN dbo.Kvkk_Faaliyetler fa ON fa.kvkk_faaliyet_id = k.kvkk_kayit_faaliyet_id
+            INNER JOIN dbo.Kvkk_Departmanlar d ON d.kvkk_departman_id = fa.kvkk_faaliyet_departman_id
+            INNER JOIN dbo.Firmalar f ON f.firma_id = fa.kvkk_faaliyet_firma_id
+            LEFT JOIN dbo.tanim_KvkkSecenekler v ON v.kvkk_secenek_id = k.kvkk_kayit_veri_turu_id
+            LEFT JOIN dbo.tanim_KvkkSecenekler kat ON kat.kvkk_secenek_id = v.kvkk_secenek_ust_id
+            LEFT JOIN dbo.tanim_KvkkSecenekler du ON du.kvkk_secenek_id = k.kvkk_kayit_durum_id
+            WHERE $filtreSql
+            ORDER BY f.firma_adi, d.kvkk_departman_sira_no, d.kvkk_departman_adi, fa.kvkk_faaliyet_sira_no, fa.kvkk_faaliyet_adi,
+                     k.kvkk_kayit_sira_no, k.kvkk_kayit_id
+        ", $filtreParams);
+
+        $iliskiler = $db->fetchAll("
+            SELECT i.kvkk_iliski_kayit_id AS id, i.kvkk_iliski_tip AS tip, i.kvkk_iliski_aciklama AS aciklama,
+                   COALESCE(s.kvkk_secenek_adi, h.kvkk_hukuki_sebep_adi, i.kvkk_iliski_serbest)
+                     + ISNULL(' (' + i.kvkk_iliski_ulke + ')', '') AS ad
+            FROM dbo.Kvkk_Iliskiler i
+            LEFT JOIN dbo.tanim_KvkkSecenekler s ON s.kvkk_secenek_id = i.kvkk_iliski_secenek_id
+            LEFT JOIN dbo.tanim_KvkkHukukiSebepler h ON h.kvkk_hukuki_sebep_id = i.kvkk_iliski_hukuki_sebep_id
+            WHERE i.Durum = 1 AND i.kvkk_iliski_kayit_id IN (
+                SELECT k.kvkk_kayit_id FROM dbo.Kvkk_EnvanterKayitlari k
+                INNER JOIN dbo.Kvkk_Faaliyetler fa ON fa.kvkk_faaliyet_id = k.kvkk_kayit_faaliyet_id
+                WHERE $filtreSql
+            )
+            ORDER BY i.kvkk_iliski_id
+        ", $filtreParams);
+
+        $bos = ['isleme_amaci' => [], 'kisi_grubu' => [], 'hukuki_sebep' => [], 'imha_yontemi' => [], 'alici_grubu' => [], 'yurtdisi_alici' => []];
+        $harita = [];
+        foreach ($satirlar as $i => $s) {
+            $satirlar[$i]['iliskiler'] = $bos;
+            $satirlar[$i]['hukuki_gerekce'] = null;
+            $harita[$s['id']] = $i;
+        }
+        foreach ($iliskiler as $il) {
+            $i = $harita[$il['id']] ?? null;
+            if ($i === null || !isset($bos[$il['tip']]) || $il['ad'] === null) {
+                continue;
+            }
+            $satirlar[$i]['iliskiler'][$il['tip']][] = $il['ad'];
+            if ($il['tip'] === 'hukuki_sebep' && $satirlar[$i]['hukuki_gerekce'] === null) {
+                $satirlar[$i]['hukuki_gerekce'] = $il['aciklama'];
+            }
+        }
+
+        return ['success' => true, 'data' => $satirlar];
+    }
+
     public static function envanterIstatistik($db, $firmaScopeIds, $post) {
         [$filtreSql, $filtreParams] = self::envanterFiltre($firmaScopeIds, ['firma_id' => $post['firma_id'] ?? null]);
         // MSSQL aggregate içinde alt sorguya izin vermez; bayraklar türetilmiş tabloda hesaplanır

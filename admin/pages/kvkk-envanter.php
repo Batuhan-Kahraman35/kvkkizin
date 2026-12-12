@@ -54,6 +54,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(KvkkServis::envanterListele($db, $firmaScopeIds, $_POST));
                 break;
 
+            case 'excel':
+                echo json_encode(KvkkServis::envanterDisaAktar($db, $firmaScopeIds, $_POST));
+                break;
+
             case 'stats':
                 echo json_encode(['success' => true, 'data' => KvkkServis::envanterIstatistik($db, $firmaScopeIds, $_POST)]);
                 break;
@@ -261,6 +265,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <div class="card-header">
                             <h3 class="card-title"><i class="bi bi-database-lock"></i> Envanter</h3>
                             <div class="card-tools">
+                                <button type="button" class="btn btn-success btn-sm me-1" id="excelBtn" onclick="excelAktar()">
+                                    <i class="bi bi-file-earmark-excel"></i> Excel
+                                </button>
                                 <?php if ($permissions['can_add']): ?>
                                 <button type="button" class="btn btn-primary btn-sm" onclick="yeniKayit()">
                                     <i class="bi bi-plus-circle"></i> Yeni Satır
@@ -439,6 +446,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <script src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap5.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.all.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <script src="/Admin/assets/js/custom.js"></script>
 
     <script>
@@ -621,6 +629,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             tanimlariYukle();
         });
+
+        // Çoklu alanlar: her değer ayrı satır (kartezyen çarpım), diğer bilgiler tekrar eder
+        const EXCEL_COKLU = ['isleme_amaci', 'kisi_grubu', 'hukuki_sebep', 'imha_yontemi', 'alici_grubu', 'yurtdisi_alici'];
+        const EXCEL_MAX_SATIR = 200000;
+
+        function excelAktar() {
+            const btn = $('#excelBtn').prop('disabled', true);
+            $.post('', $.extend({ action: 'excel' }, filtre), function(r) {
+                if (!r.success) { showToast(r.message || 'Excel hazırlanamadı', 'error'); return; }
+                if (!r.data.length) { showToast('Filtreye uyan satır yok', 'warning'); return; }
+
+                const baslik = ['Firma', 'Departman', 'Süreç', 'Faaliyet', 'Veri Kategorisi', 'Kişisel Veri', 'Özel Nitelikli',
+                    'İşleme Amacı', 'Kişi Grubu', 'Hukuki Sebep', 'Hukuki Gerekçe', 'Saklama Süresi', 'Saklama Dayanağı',
+                    'İmha Yöntemi', 'İmha Sorumlusu', 'Alıcı Grubu', 'Yurt Dışı Aktarım', 'Yurt Dışı Alıcı', 'Durum'];
+                const satirlar = [baslik];
+                for (const k of r.data) {
+                    // Boş liste tek boş değer sayılır, satır kaybolmasın
+                    let kombinasyonlar = [{}];
+                    for (const tip of EXCEL_COKLU) {
+                        const degerler = k.iliskiler[tip].length ? k.iliskiler[tip] : [''];
+                        const yeni = [];
+                        for (const kom of kombinasyonlar) {
+                            for (const d of degerler) yeni.push($.extend({}, kom, { [tip]: d }));
+                        }
+                        kombinasyonlar = yeni;
+                    }
+                    for (const c of kombinasyonlar) {
+                        satirlar.push([k.firma, k.departman, k.surec || '', k.faaliyet, k.kategori || '', k.veri_turu || '',
+                            k.ozel == 1 ? 'Evet' : 'Hayır', c.isleme_amaci, c.kisi_grubu, c.hukuki_sebep, k.hukuki_gerekce || '',
+                            k.saklama || '', k.saklama_dayanak || '', c.imha_yontemi, k.imha_sorumlu || '', c.alici_grubu,
+                            k.yurtdisi == 1 ? 'Evet' : 'Hayır', c.yurtdisi_alici, k.durum || '']);
+                    }
+                    if (satirlar.length > EXCEL_MAX_SATIR) {
+                        showToast('Excel ' + EXCEL_MAX_SATIR.toLocaleString('tr-TR') + ' satırı aşıyor, filtreyi daraltın', 'error');
+                        return;
+                    }
+                }
+
+                const sayfa = XLSX.utils.aoa_to_sheet(satirlar);
+                sayfa['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: satirlar.length - 1, c: baslik.length - 1 } }) };
+                sayfa['!cols'] = baslik.map(b => ({ wch: Math.max(14, b.length + 2) }));
+                const kitap = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(kitap, sayfa, 'Envanter');
+                const t = new Date();
+                const tarih = [String(t.getDate()).padStart(2, '0'), String(t.getMonth() + 1).padStart(2, '0'), t.getFullYear()].join('.');
+                XLSX.writeFile(kitap, 'kvkk-envanter-' + tarih + '.xlsx');
+                showToast((satirlar.length - 1).toLocaleString('tr-TR') + ' satır dışa aktarıldı', 'success');
+            }, 'json')
+                .fail(() => showToast('Excel hazırlanamadı', 'error'))
+                .always(() => btn.prop('disabled', false));
+        }
 
         function loadStats() {
             $.post('', { action: 'stats', firma_id: filtre.firma_id || '' }, function(r) {
