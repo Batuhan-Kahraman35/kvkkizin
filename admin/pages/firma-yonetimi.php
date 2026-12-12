@@ -1322,6 +1322,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </a>
                     `;
                 }
+                islemler += `
+                    <button class="btn btn-sm btn-success" onclick="sertifikaIndir(${firma.firma_id}, this)" title="Sertifika İndir">
+                        <i class="bi bi-award"></i>
+                    </button>
+                `;
                 if (permissions.canEdit) {
                     islemler += `
                         <button class="btn btn-sm btn-warning" onclick="editFirma(${firma.firma_id})" title="Düzenle">
@@ -1464,6 +1469,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     showToast('Kayıt yüklenirken hata oluştu', 'error');
                 }
             });
+        }
+
+        // Sertifika anlık üretilir: başarıda PDF iner, eksik adres/sözleşmede sunucunun mesajı gösterilir
+        function sertifikaIndir(firmaid, btn) {
+            btn.disabled = true;
+            fetch('/admin/sertifika-indir.php?firma_id=' + firmaid, { credentials: 'same-origin' })
+                .then(function(yanit) {
+                    if ((yanit.headers.get('Content-Type') || '').indexOf('application/pdf') !== 0) {
+                        return yanit.json().then(function(veri) { throw new Error(veri.message || 'Sertifika üretilemedi'); });
+                    }
+                    const ad = /filename="([^"]+)"/.exec(yanit.headers.get('Content-Disposition') || '');
+                    return yanit.blob().then(function(dosya) {
+                        const baglanti = document.createElement('a');
+                        baglanti.href = URL.createObjectURL(dosya);
+                        baglanti.download = ad ? ad[1] : 'KVKK_Sertifika.pdf';
+                        document.body.appendChild(baglanti);
+                        baglanti.click();
+                        baglanti.remove();
+                        setTimeout(function() { URL.revokeObjectURL(baglanti.href); }, 1000);
+                    });
+                })
+                .catch(function(hata) {
+                    showToast(hata.message || 'Sertifika üretilemedi', 'error');
+                })
+                .finally(function() {
+                    btn.disabled = false;
+                });
         }
 
         function deleteFirma(firmaid) {
