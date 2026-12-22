@@ -13,6 +13,8 @@
  */
 
 require_once __DIR__ . '/TelefonHelper.php';
+require_once __DIR__ . '/EvrakSetServis.php';
+require_once __DIR__ . '/../../includes/FormYerTutucu.php';
 
 class EskiSistemAktarim
 {
@@ -73,6 +75,14 @@ class EskiSistemAktarim
 
     /** Eski yetki (auths.auth_id) → önerilen departman kodu. Bilgi İşlem (tam yetki) otomatik önerilmez. */
     const YETKI_DEPARTMAN = [1 => 'yonetici', 2 => 'yonetici', 3 => 'personel'];
+
+    /** Eski forms onay metni kolonu → yeni Formlar kolonu (yer tutucu çevrimi bu metinlerde yapılır) */
+    const METIN_KOLONLARI = [
+        'aydinlatma_metni' => 'form_aydinlatma_metni',
+        'acikriza_metni'   => 'form_acik_riza_metni',
+        'etk_metni'        => 'form_etk_metni',
+        'gps_metin'        => 'form_gps_metni',
+    ];
 
     /** @var Database */
     private $db;
@@ -352,7 +362,7 @@ class EskiSistemAktarim
 
     /**
      * Eşlemesi olmayan eski firma için hedef önerisi.
-     * Önce birebir aynı ad, yoksa biri diğerini kapsayan tek benzer ad ("DOKTOR GÜLCAN ÇELİK" ↔ "GÜLCAN ÇELİK").
+     * Önce birebir aynı ad, yoksa biri diğerini kapsayan tek benzer ad ("DOKTOR AYŞE ÖRNEK" ↔ "AYŞE ÖRNEK").
      * @return array|null ['firma_id', 'tip' => 'ayni'|'benzer']
      */
     private function hedefOner($eskiAd)
@@ -639,6 +649,108 @@ class EskiSistemAktarim
      * Önizleme: firma + alt firmaları, kullanıcıları, formları
      * ========================================================================= */
 
+    /* -------------------- Form metinlerinde yer tutucu -------------------- */
+
+    /**
+     * Yer tutucuya çevrilebilen firma alanları: kod => [etiket, kolon, tip, max]
+     * Etiketler tanim_EvrakDegiskenleri'nden, yazılabilir kolonlar EvrakSetServis::FIRMA_ALANLARI'ndan gelir.
+     */
+    private function yerTutucuAlanlari()
+    {
+        $alanlar = [];
+        foreach (EvrakSetServis::degiskenler($this->db) as $d) {
+            $kod = $d['evrak_degisken_kod'];
+            $kural = EvrakSetServis::FIRMA_ALANLARI[$d['evrak_degisken_kaynak_alan']] ?? null;
+            if ($d['evrak_degisken_kaynak'] !== 'firma' || !$kural
+                || !($kod === FormYerTutucu::UNVAN || $kod === FormYerTutucu::ADRES || isset(FormYerTutucu::BAGLAMLAR[$kod]))) {
+                continue;
+            }
+            $alanlar[$kod] = ['etiket' => $d['evrak_degisken_etiket'], 'kolon' => $kural['kolon'], 'tip' => $kural['tip'], 'max' => $kural['max']];
+        }
+        return $alanlar;
+    }
+
+    /** Eski firmaların tüm form onay metinleri: [co_id => [metin, ...]] */
+    private function firmaMetinleri(array $coIdler)
+    {
+        $sonuc = [];
+        if (!$coIdler) {
+            return $sonuc;
+        }
+        $kolonlar = implode(', ', array_keys(self::METIN_KOLONLARI));
+        foreach ($this->my("SELECT form_coid, $kolonlar FROM forms WHERE form_coid IN (" . self::inListe($coIdler) . ")") as $r) {
+            foreach (array_keys(self::METIN_KOLONLARI) as $k) {
+                $sonuc[(int)$r['form_coid']][] = (string)$r[$k];
+            }
+        }
+        return $sonuc;
+    }
+
+    /** Eski firma kartı + metin analizi (önizleme ve aktarım aynı sonucu kullanır) */
+    private static function eskiFirmaAnaliz(array $f, array $metinler, array $ilAdlari)
+    {
+        return FormYerTutucu::analiz($metinler, [
+            FormYerTutucu::UNVAN    => (string)$f['co_title'],
+            FormYerTutucu::ADRES    => (string)$f['co_address'],
+            'firma_telefon'         => (string)$f['co_phone'],
+            'firma_internet_sitesi' => (string)$f['co_website'],
+        ], $ilAdlari);
+    }
+
+    /**
+     * Yeni açılacak firmanın kartına önerilen değerler: metinde bulunan, yoksa eski karttaki değer
+     * @return array ['alanlar' => [[kod, etiket, deger, metinde, adet, bos]], 'il_id' => ?int]
+     */
+    private static function yerTutucuOneri(array $f, array $analiz, array $alanlar, array $ilIdleri)
+    {
+        $eski = [FormYerTutucu::UNVAN => $f['co_title'], FormYerTutucu::ADRES => $f['co_address'],
+                 'firma_telefon' => $f['co_phone'], 'firma_internet_sitesi' => $f['co_website']];
+        $liste = [];
+        foreach ($alanlar as $kod => $a) {
+            $x = $analiz[$kod] ?? ['oneri' => '', 'yazimlar' => [], 'secili' => [], 'bos' => 0];
+            $adet = 0;
+            foreach ($x['secili'] as $y) {
+                $adet += $x['yazimlar'][$y];
+            }
+            $deger = $x['oneri'] !== '' ? $x['oneri'] : trim((string)($eski[$kod] ?? ''));
+            $liste[] = [
+                'kod'     => $kod,
+                'etiket'  => $a['etiket'],
+                'deger'   => $a['max'] ? mb_substr($deger, 0, $a['max']) : $deger,
+                'metinde' => $x['oneri'],
+                'adet'    => $adet,
+                'bos'     => (int)($x['bos'] ?? 0),
+                // Metinde öneriye benzemeyen yazım (ör. başka firmanın adı) çevrilmez, uyarı gösterilir
+                'diger'   => array_values(array_diff(array_keys($x['yazimlar']), $x['secili'])),
+            ];
+        }
+        $il = $analiz[FormYerTutucu::ADRES]['il'] ?? null;
+        return ['alanlar' => $liste, 'il_id' => $il !== null ? ($ilIdleri[$il] ?? null) : null];
+    }
+
+    /**
+     * Mevcut (eşlenen veya önceden taşınmış) firmanın formları için çevrilecek yazımlar:
+     * kart değiştirilmez, yalnız metinde kart değeriyle aynı yazılan geçişler çevrilir.
+     */
+    private function kartYazimlari($hedefFirmaId, array $metinler, array $alanlar)
+    {
+        $kart = [];
+        foreach (EvrakSetServis::firmaDegerleri($this->db, $hedefFirmaId)['detay'] as $d) {
+            if (isset($alanlar[$d['kod']]) && $d['deger'] !== '') {
+                $kart[$d['kod']] = $d['deger'];
+            }
+        }
+        $yazimlar = [];
+        foreach (FormYerTutucu::analiz($metinler, $kart) as $kod => $x) {
+            if (!isset($kart[$kod])) {
+                continue;
+            }
+            $a = FormYerTutucu::anahtar($kart[$kod]);
+            $yazimlar[$kod] = array_values(array_filter(array_keys($x['yazimlar']), fn($y) => FormYerTutucu::anahtar($y) === $a));
+        }
+        return $yazimlar;
+    }
+
     public function onizle($coId)
     {
         $coId = (int)$coId;
@@ -665,6 +777,12 @@ class EskiSistemAktarim
         $ustEsleme = $this->eslemeler('companies', $ustIdler);
         $sonuclar = $this->sonuclar();
 
+        // Form metinlerinden firma bilgisi önerileri (yalnız taşınmamış firmalar)
+        $ytAlanlar = $this->yerTutucuAlanlari();
+        $iller = EvrakSetServis::iller($this->db);
+        $ilIdleri = array_column($iller, 'il_id', 'il_adi');
+        $metinler = $this->firmaMetinleri(array_values(array_filter($coIdler, fn($c) => !isset($firmaEsleme[$c]))));
+
         $firmaSonuc = [];
         foreach ($firmalar as $f) {
             $id = (int)$f['co_id'];
@@ -687,6 +805,7 @@ class EskiSistemAktarim
                 'durum_renk'     => $es ? ($sonuclar[$es['sonuc_kod']]['renk'] ?? 'secondary') : null,
                 'oneri_tip'      => $oneri['tip'] ?? null,
                 'uyari'          => $uyari,
+                'yer_tutucu'     => $es ? null : self::yerTutucuOneri($f, self::eskiFirmaAnaliz($f, $metinler[$id] ?? [], array_keys($ilIdleri)), $ytAlanlar, $ilIdleri),
             ];
         }
         $firmaHedef = array_column($firmaSonuc, 'hedef_id', 'co_id');
@@ -843,6 +962,7 @@ class EskiSistemAktarim
             'kullanicilar'    => $kullanicilar,
             'formlar'         => $formlar,
             'departmanlar'    => $departmanlar,
+            'iller'           => array_map(fn($i) => ['id' => (int)$i['il_id'], 'adi' => $i['il_adi']], $iller),
         ];
     }
 
@@ -852,12 +972,17 @@ class EskiSistemAktarim
 
     /**
      * @param int[]  $firmaIdler   Taşınacak eski firma id'leri
-     * @param array  $kullanicilar [['id'=>, 'email'=>, 'departman_id'=>], ...]
+     * @param array  $kullanicilar [['id'=>, 'email'=>, 'otomatik'=>0|1, 'departman_id'=>], ...]
+     *                             otomatik=1: adres eski sistemden gelmedi (üretildi / firma e-postası)
      * @param int[]  $formIdler    Taşınacak eski form id'leri
      * @param array  $firmaHedefler [eski co_id => yeni firma_id]; 0 / yok = yeni firma oluştur
      * @param int[]  $smsIdler     Taşınacak eski sms id'leri
+     * @param array  $yerTutucu    [eski co_id => ['cevir' => 0|1, 'alanlar' => [kod => değer], 'il_id' => int]]
+     *                             Yeni firmanın kartı bu değerlerle açılır; cevir=1 ise form metinlerindeki
+     *                             firma bilgisi {{kod}} yer tutucusuna çevrilir. Gelmeyen firmada metinler
+     *                             yalnız hedef kartla birebir aynı yazımlarda çevrilir.
      */
-    public function aktarYapi(array $firmaIdler, array $kullanicilar, array $formIdler, array $firmaHedefler = [], array $smsIdler = [])
+    public function aktarYapi(array $firmaIdler, array $kullanicilar, array $formIdler, array $firmaHedefler = [], array $smsIdler = [], array $yerTutucu = [])
     {
         $rapor = [];
         $ekle = function ($tur, $kaynakId, $ad, $kod, $mesaj = null, $hedefId = null) use (&$rapor) {
@@ -872,13 +997,17 @@ class EskiSistemAktarim
         foreach ($kullanicilar as $k) {
             $id = (int)($k['id'] ?? 0);
             if ($id > 0) {
-                $kulSecim[$id] = ['email' => trim((string)($k['email'] ?? '')), 'departman_id' => (int)($k['departman_id'] ?? 0)];
+                $kulSecim[$id] = ['email' => trim((string)($k['email'] ?? '')), 'otomatik' => !empty($k['otomatik']), 'departman_id' => (int)($k['departman_id'] ?? 0)];
             }
         }
 
         $departmanlar = array_map('intval', array_column(
             $this->db->fetchAll("SELECT departman_id FROM dbo.Kullanici_Departmanlar WHERE departman_durum = 1"), 'departman_id'));
         $simdi = date('Y-m-d H:i:s');
+
+        $ytAlanlar = $this->yerTutucuAlanlari();
+        $ilAdlari = array_column(EvrakSetServis::iller($this->db), 'il_adi', 'il_id');
+        $donusum = []; // eski co_id => çevrilecek yazımlar ([kod => [yazım]]) veya null (çevirme)
 
         $conn = $this->db->getConnection();
         sqlsrv_begin_transaction($conn);
@@ -909,6 +1038,10 @@ class EskiSistemAktarim
                     if (!$hedef) {
                         throw new Exception("Seçilen hedef firma bulunamadı (#$secilen).");
                     }
+                    // Kart değiştirilmez; çevirme kapatıldıysa formlarda da yer tutucu kullanılmaz
+                    if (isset($yerTutucu[$id]) && empty($yerTutucu[$id]['cevir'])) {
+                        $donusum[$id] = null;
+                    }
                     $mesaj = 'Mevcut firmaya eşlendi: ' . trim($hedef['firma_adi']);
                     $this->eslemeYaz('companies', $id, 'Firmalar', $secilen, 'eslesti', $mesaj);
                     $firmaEsleme[$id] = ['hedef_id' => $secilen, 'sonuc_kod' => 'eslesti'];
@@ -919,7 +1052,7 @@ class EskiSistemAktarim
                 $ustId = (int)$f['co_maincompany'];
                 $hedefUst = ($ustId && $ustId !== $id) ? ($firmaEsleme[$ustId]['hedef_id'] ?? null) : null;
 
-                $hedefId = $this->msEkle('dbo.Firmalar', 'firma_id', [
+                $kart = [
                     'firma_ust_firma_id'           => $hedefUst,
                     'firma_adi'                    => mb_substr(trim($f['co_name']), 0, 200),
                     'firma_ticari_unvan'           => self::metin($f['co_title'], 300),
@@ -931,8 +1064,52 @@ class EskiSistemAktarim
                     'firma_durum'                  => 1,
                     'firma_olusturan_kullanici_id' => $this->kullaniciId,
                     'firma_olusturma_tarihi'       => $simdi,
-                ]);
+                ];
+
+                // Önizlemede onaylanan kart değerleri ve metin çevrimi
+                $yt = $yerTutucu[$id] ?? null;
+                $ytMesaj = null;
+                if (is_array($yt)) {
+                    $gelen = (array)($yt['alanlar'] ?? []);
+                    foreach ($ytAlanlar as $kod => $a) {
+                        if (!array_key_exists($kod, $gelen)) {
+                            continue;
+                        }
+                        $deger = trim((string)$gelen[$kod]);
+                        if ($deger !== '' && $a['tip'] === 'eposta' && !filter_var($deger, FILTER_VALIDATE_EMAIL)) {
+                            throw new Exception(trim($f['co_name']) . ": {$a['etiket']} geçerli bir e-posta adresi değil ($deger).");
+                        }
+                        if ($deger !== '' && $a['max'] && mb_strlen($deger) > $a['max']) {
+                            throw new Exception(trim($f['co_name']) . ": {$a['etiket']} en fazla {$a['max']} karakter olabilir.");
+                        }
+                        $kart[$a['kolon']] = $deger !== '' ? $deger : null;
+                    }
+                    $ilId = (int)($yt['il_id'] ?? 0);
+                    if ($ilId > 0 && isset($ilAdlari[$ilId])) {
+                        $kart['firma_il_id'] = $ilId;
+                    }
+
+                    if (!empty($yt['cevir'])) {
+                        // Önizlemeyle aynı analiz; yalnız kartta değeri olan alanın yazımları çevrilir
+                        $analiz = self::eskiFirmaAnaliz($f, $this->firmaMetinleri([$id])[$id] ?? [], array_values($ilAdlari));
+                        $yazimlar = [];
+                        foreach ($ytAlanlar as $kod => $a) {
+                            if (!empty($kart[$a['kolon']]) && !empty($analiz[$kod]['secili'])) {
+                                $yazimlar[$kod] = $analiz[$kod]['secili'];
+                            }
+                        }
+                        $donusum[$id] = $yazimlar;
+                    } else {
+                        $donusum[$id] = null;
+                        $ytMesaj = 'Form metinleri yer tutucuya çevrilmeyecek';
+                    }
+                }
+
+                $hedefId = $this->msEkle('dbo.Firmalar', 'firma_id', $kart);
                 $mesaj = ($ustId && $ustId !== $id && !$hedefUst) ? 'Üst firma taşınmadığı için ana firma olarak eklendi' : null;
+                if ($ytMesaj) {
+                    $mesaj = $mesaj ? "$mesaj; $ytMesaj" : $ytMesaj;
+                }
                 $this->eslemeYaz('companies', $id, 'Firmalar', $hedefId, 'eklendi', $mesaj);
                 $firmaEsleme[$id] = ['hedef_id' => $hedefId, 'sonuc_kod' => 'eklendi'];
                 $ekle('Firma', $id, $f['co_name'], 'eklendi', $mesaj, $hedefId);
@@ -1050,6 +1227,13 @@ class EskiSistemAktarim
                     }
 
                     $mevcut = $this->db->fetchOne("SELECT TOP 1 kullanici_id FROM dbo.Kullanicilar WHERE kullanici_email = ?", [$email]);
+                    $epostaMesaj = '';
+                    if ($mevcut && $secim['otomatik']) {
+                        // Otomatik verilen adres (firma e-postası) başka kullanıcıda: onunla eşleştirilmez, adres üretilir
+                        $epostaMesaj = "; $email başka kullanıcıda, otomatik e-posta verildi";
+                        $email = $this->otomatikEposta($u['u_username'] ?: $u['u_name'], $id);
+                        $mevcut = null;
+                    }
                     if ($mevcut) {
                         $hedefId = (int)$mevcut['kullanici_id'];
                         $this->eslemeYaz('users', $id, 'Kullanicilar', $hedefId, 'eslesti', 'Aynı e-posta ile kullanıcı mevcut');
@@ -1078,6 +1262,7 @@ class EskiSistemAktarim
                         'kullanici_firma_id'           => $hedefFirma,
                     ]);
                     $mesaj = $silindi ? 'Eski sistemde silinmiş; pasif eklendi' : 'Şifre sıfırlanmalı';
+                    $mesaj .= $epostaMesaj;
                     $this->eslemeYaz('users', $id, 'Kullanicilar', $hedefId, 'eklendi', $mesaj);
                     $ekle('Kullanıcı', $id, $ad, 'eklendi', $mesaj, $hedefId);
                 }
@@ -1118,6 +1303,22 @@ class EskiSistemAktarim
                     if ($uniqid === '' || strlen($uniqid) > 32
                         || $this->db->fetchOne("SELECT TOP 1 form_id FROM dbo.Formlar WHERE form_uniqid = ?", [$uniqid])) {
                         $uniqid = bin2hex(random_bytes(8));
+                    }
+
+                    // Onay metinlerindeki firma bilgisi → {{kod}} (değer karttan doldurulur)
+                    $coid = (int)$f['form_coid'];
+                    if (!array_key_exists($coid, $donusum)) {
+                        $donusum[$coid] = $this->kartYazimlari($hedefFirma, $this->firmaMetinleri([$coid])[$coid] ?? [], $ytAlanlar);
+                    }
+                    $ytSayi = 0;
+                    $ytKalan = 0;
+                    if ($donusum[$coid] !== null) {
+                        foreach (array_keys(self::METIN_KOLONLARI) as $k) {
+                            $c = FormYerTutucu::donustur((string)$f[$k], $donusum[$coid]);
+                            $f[$k] = $c['metin'];
+                            $ytSayi += array_sum($c['sayac']);
+                            $ytKalan += array_sum($c['kalan']);
+                        }
                     }
 
                     $hedefId = $this->msEkle('dbo.Formlar', 'form_id', [
@@ -1167,8 +1368,11 @@ class EskiSistemAktarim
                         'form_alani_etiket', 'form_alani_olusturan_kullanici_id', 'form_alani_olusturma_tarihi',
                     ], $alanSatirlari);
 
-                    $this->eslemeYaz('forms', $id, 'Formlar', $hedefId, 'eklendi', count($alanSatirlari) . ' alan');
-                    $ekle('Form', $id, $f['form_ad'], 'eklendi', count($alanSatirlari) . ' alan', $hedefId);
+                    $mesaj = count($alanSatirlari) . ' alan'
+                           . ($ytSayi ? ", $ytSayi yer tutucu" : '')
+                           . ($ytKalan ? ", $ytKalan geçiş yazım farkı nedeniyle çevrilmedi (metni kontrol edin)" : '');
+                    $this->eslemeYaz('forms', $id, 'Formlar', $hedefId, 'eklendi', $mesaj);
+                    $ekle('Form', $id, $f['form_ad'], 'eklendi', $mesaj, $hedefId);
                     $basvuruFormlari[] = $id;
                 }
             }

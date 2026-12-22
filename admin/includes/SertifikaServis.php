@@ -19,6 +19,13 @@ class SertifikaServis {
     /** Sertifikanın kapsadığı takvim yılı (01.01 - 31.12) */
     const YIL = 2027;
 
+    /** Sertifikada kullanılan firma alanları (Firma Düzenle modalındaki bilgi simgeleri); veri() ile uyumlu tutulmalı */
+    const FIRMA_ALANLARI = [
+        'firma_ticari_unvan' => 'KVKK sertifikasında firma adı olarak basılır',
+        'firma_adi'          => 'KVKK sertifikasında, ticari unvan boşsa firma adı olarak basılır',
+        'firma_adres'        => 'KVKK sertifikasında adres olarak basılır (boşsa sertifika üretilmez)',
+    ];
+
     public static function arkaplanYolu() {
         return dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . 'config' . DIRECTORY_SEPARATOR . 'sertifika' . DIRECTORY_SEPARATOR . 'arkaplan.jpg';
     }

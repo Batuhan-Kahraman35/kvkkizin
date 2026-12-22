@@ -13,6 +13,7 @@ require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/TelefonHelper.php';
 require_once __DIR__ . '/../includes/FormHelper.php';
+require_once __DIR__ . '/../includes/EvrakSetServis.php';
 requireAuth();
 
 $user = Auth::user();
@@ -681,6 +682,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <!-- Metinler -->
                             <div class="tab-pane fade" id="tabMetinler" role="tabpanel">
                                 <div class="row g-3">
+                                    <div class="col-md-12">
+                                        <div class="alert alert-light border small mb-0">
+                                            <i class="bi bi-braces"></i> Metinlerde yer tutucu kullanabilirsiniz, formda firma kaydındaki güncel değer gösterilir:
+                                            <?php foreach (EvrakSetServis::degiskenler($db) as $d): if ($d['evrak_degisken_kaynak'] !== 'firma') continue; ?>
+                                                <span class="text-nowrap me-2"><code>{{<?= htmlspecialchars($d['evrak_degisken_kod']) ?>}}</code> <?= htmlspecialchars($d['evrak_degisken_etiket']) ?></span>
+                                            <?php endforeach; ?>
+                                        </div>
+                                    </div>
                                     <div class="col-md-12">
                                         <label for="form_aydinlatma_metni" class="form-label">Aydınlatma Metni</label>
                                         <textarea class="form-control" id="form_aydinlatma_metni" name="form_aydinlatma_metni" rows="5"></textarea>

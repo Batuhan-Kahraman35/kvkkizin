@@ -14,7 +14,9 @@
 require_once __DIR__ . '/../admin/db.php';
 require_once __DIR__ . '/../admin/includes/SmsApi.php';
 require_once __DIR__ . '/../admin/includes/TelefonHelper.php';
+require_once __DIR__ . '/../admin/includes/EvrakSetServis.php';
 require_once __DIR__ . '/OnayKanit.php';
+require_once __DIR__ . '/FormYerTutucu.php';
 require_once __DIR__ . '/Ayarlar.php';
 require_once __DIR__ . '/Webhook.php';
 
@@ -40,6 +42,9 @@ class FormBasvuru
 
     /** @var Database */
     private $db;
+
+    /** Onay metinlerindeki {{kod}} yer tutucularının firma değerleri: [firma_id => [kod => deger]] */
+    private static $firmaDegerleri = [];
 
     public function __construct()
     {
@@ -149,6 +154,7 @@ class FormBasvuru
         foreach (self::METINLER as $anahtar => [$kolon, $zorunluKolon, $baslik, $hedef]) {
             $metin = trim((string)($form[$kolon] ?? ''));
             if ($metin !== '') {
+                $metin = self::yerTutucuDoldur($metin, $form['firma_id']);
                 $sonuc[$anahtar] = [
                     'baslik'  => $baslik,
                     'metin'   => $metin,
@@ -159,6 +165,39 @@ class FormBasvuru
             }
         }
         return $sonuc;
+    }
+
+    /**
+     * Metindeki {{kod}} yer tutucularını firma kaydındaki değerle doldurur.
+     * Kodlar tanim_EvrakDegiskenleri'nden (kaynak: firma) gelir; tanımsız kod olduğu gibi kalır,
+     * kartta boş olan alan FormYerTutucu::BOS_DEGER olarak gösterilir.
+     * Hash doldurulmuş metinden üretildiği için kanıt, müşterinin gördüğü metindir.
+     */
+    private static function yerTutucuDoldur($metin, $firmaId)
+    {
+        if (strpos($metin, '{{') === false) {
+            return $metin;
+        }
+        $firmaId = (int)$firmaId;
+        if (!isset(self::$firmaDegerleri[$firmaId])) {
+            $degerler = [];
+            foreach (EvrakSetServis::firmaDegerleri(Database::getInstance(), $firmaId)['detay'] as $d) {
+                if ($d['kaynak'] === 'firma') {
+                    $degerler[$d['kod']] = $d['deger'];
+                }
+            }
+            self::$firmaDegerleri[$firmaId] = $degerler;
+        }
+        $degerler = self::$firmaDegerleri[$firmaId];
+        $html = $metin !== strip_tags($metin);
+        return preg_replace_callback(EvrakSablonHelper::DESEN, function ($m) use ($degerler, $html) {
+            if (!array_key_exists($m[1], $degerler)) {
+                return $m[0];
+            }
+            // Kartta boş alan çizgi olarak görünür (metnin eski halindeki boşluk gibi)
+            $deger = $degerler[$m[1]] !== '' ? $degerler[$m[1]] : FormYerTutucu::BOS_DEGER;
+            return $html ? htmlspecialchars($deger, ENT_QUOTES, 'UTF-8') : $deger;
+        }, $metin);
     }
 
     /** Yönetici girişli metni güvenli HTML'e çevirir (izinli etiketler, öznitelik yok) */

@@ -76,12 +76,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $kullanicilar = json_decode($_POST['kullanicilar'] ?? '[]', true) ?: [];
                 $firmaHedefler = json_decode($_POST['firma_hedef'] ?? '{}', true) ?: [];
+                $yerTutucu = json_decode($_POST['yer_tutucu'] ?? '{}', true) ?: [];
                 $sonuc = $aktarim->aktarYapi(
                     (array)($_POST['firmalar'] ?? []),
                     $kullanicilar,
                     (array)($_POST['formlar'] ?? []),
                     $firmaHedefler,
-                    (array)($_POST['sms'] ?? [])
+                    (array)($_POST['sms'] ?? []),
+                    $yerTutucu
                 );
                 echo json_encode(['success' => true, 'data' => $sonuc]);
                 break;
@@ -321,6 +323,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                         <div class="alert alert-light border small py-2 mt-2 mb-2">
                             <i class="bi bi-info-circle"></i> Yeni sistemde giriş e-posta ile yapılır; e-postası olmayan kullanıcıya <b>kullanıcı adı@site alan adı</b> otomatik verilir (<span class="badge text-bg-warning">Otomatik</span>), istenirse değiştirilebilir.
+                            Yeni açılan firmada <b>Veri Sorumlusu Mail Adresi</b> doluysa firmanın ilk seçili otomatik kullanıcısı bu adresle açılır.
                             Eski şifreler (MD5) taşınamaz: rastgele şifre atanır, kullanıcı <b>Şifremi Unuttum</b> ile yeni şifre alır.
                         </div>
                         <div class="table-responsive mb-3">
@@ -509,14 +512,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <td>${f.co_id}</td>
                     <td><strong>${esc(f.co_name)}</strong>${f.co_title ? `<br><small class="text-muted">${esc(f.co_title)}</small>` : ''}</td>
                     <td>${f.ust_ad ? esc(f.ust_ad) : '-'}</td>
-                    <td>${hedef}</td></tr>`;
+                    <td>${hedef}</td></tr>` + (f.yer_tutucu ? ytSatir(f) : '');
             }).join(''));
             d.firmalar.forEach(f => {
                 if (!f.tasindi) $(`#tblFirmalar select.hedef-firma[data-co="${f.co_id}"]`).val(f.hedef_id || 0);
+                if (f.yer_tutucu) $(`#tblFirmalar tr.yt-satir[data-yt="${f.co_id}"] select.yt-il`).val(f.yer_tutucu.il_id || '');
             });
-            $('#tblFirmalar select.hedef-firma').select2({
+            $('#tblFirmalar select.hedef-firma, #tblFirmalar select.yt-il').select2({
                 theme: 'bootstrap-5', width: '100%', dropdownParent: $('#onizlemeModal'), language: select2Dil
             });
+            $('#tblFirmalar select.hedef-firma').each((_, el) => ytHedefGuncelle(el));
 
             // SMS hesapları
             $('#smsSayi').text(d.sms.length);
@@ -554,7 +559,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <td>${esc(u.u_name || '-')}<br><small class="text-muted">${esc(u.u_username)}${u.son_giris ? ' · son giriş ' + esc(u.son_giris.substring(0, 10)) : ''}</small></td>
                     <td>${esc(u.firma_adi)}</td>
                     <td><small>${esc(u.yetki)}</small></td>
-                    <td><input type="email" class="form-control form-control-sm eposta" value="${esc(u.u_email)}" placeholder="Boş bırakılırsa otomatik üretilir" ${kilit ? 'disabled' : ''}>${u.email_otomatik ? '<span class="badge text-bg-warning mt-1">Otomatik</span> <small class="text-muted">eski sistemde e-posta yok</small>' : ''}</td>
+                    <td><input type="email" class="form-control form-control-sm eposta" value="${esc(u.u_email)}" ${u.email_otomatik ? `data-otomatik="${esc(u.u_email)}" data-co="${u.co_id}"` : ''} placeholder="Boş bırakılırsa otomatik üretilir" ${kilit ? 'disabled' : ''}>${u.email_otomatik ? '<span class="badge text-bg-warning mt-1">Otomatik</span> <small class="text-muted eposta-not">eski sistemde e-posta yok</small>' : ''}</td>
                     <td class="departman-hucre"><select class="form-select form-select-sm departman" ${kilit ? 'disabled' : ''}>
                         <option value="">Seçiniz</option>${depSecenek}</select></td>
                     <td>${hedef}</td></tr>`;
@@ -566,6 +571,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#tblKullanicilar select.departman').select2({
                 theme: 'bootstrap-5', width: '100%', dropdownParent: $('#onizlemeModal'), language: select2Dil
             });
+
+            epostaEsitle();
 
             // Formlar
             $('#formSayi').text(d.formlar.length);
@@ -589,6 +596,81 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#onizlemeYukleniyor').addClass('d-none');
             $('#onizlemeIcerik').removeClass('d-none');
             $('#btnTasi').prop('disabled', false);
+        }
+
+        /* ---------------- Form metinlerinde yer tutucu ---------------- */
+
+        // Firma satırının altı: metinlerden bulunan firma bilgileri (yeni kart değeri) + çevirme anahtarı
+        function ytSatir(f) {
+            const yt = f.yer_tutucu;
+            const ilSecenek = onizleme.iller.map(i => `<option value="${i.id}">${esc(i.adi)}</option>`).join('');
+            const alanlar = yt.alanlar.map(a => {
+                let not = '';
+                if (a.adet) not += ` <span class="badge text-bg-info" title="Metinde yer tutucuya çevrilecek geçiş">metinde ${a.adet}</span>`;
+                if (a.bos) not += ` <span class="badge text-bg-light border" title="Metinde boş bırakılmış çizgi; karttaki değerle dolacak">boş çizgi ${a.bos}</span>`;
+                if (!a.metinde && a.deger) not += ' <small class="text-muted">eski karttan</small>';
+                const diger = a.diger.length
+                    ? `<small class="d-block text-warning"><i class="bi bi-exclamation-triangle"></i> Metinde farklı yazım da var, çevrilmeyecek: ${a.diger.slice(0, 3).map(x => esc(x.length > 60 ? x.substring(0, 60) + '…' : x)).join(' · ')}</small>`
+                    : '';
+                return `<div class="col-md-6">
+                    <label class="form-label small mb-0">${esc(a.etiket)}${not}</label>
+                    <input type="text" class="form-control form-control-sm yt-alan" data-kod="${a.kod}" value="${esc(a.deger)}">${diger}</div>`;
+            }).join('');
+            return `<tr class="yt-satir" data-yt="${f.co_id}"><td></td><td colspan="4" class="bg-light">
+                <div class="form-check form-switch mb-2">
+                    <input class="form-check-input yt-cevir" type="checkbox" role="switch" id="ytCevir${f.co_id}" value="1" checked>
+                    <label class="form-check-label small" for="ytCevir${f.co_id}">
+                        Form metinlerindeki firma bilgilerini <b>yer tutucuya çevir</b>
+                        <small class="text-muted">— metinler firma kartından dolar, kart güncellenince formlar da güncellenir</small>
+                    </label>
+                </div>
+                <div class="row g-2 yt-yeni">
+                    ${alanlar}
+                    <div class="col-md-6"><label class="form-label small mb-0">İl</label>
+                        <select class="form-select form-select-sm yt-il"><option value="">Seçiniz</option>${ilSecenek}</select></div>
+                    <div class="col-12"><small class="text-muted"><i class="bi bi-info-circle"></i> Yeni firma kartı bu değerlerle açılır. Kartta boş bırakılan alan metinde çevrilmez.</small></div>
+                </div>
+                <div class="small text-info yt-mevcut d-none"><i class="bi bi-info-circle"></i> Mevcut firma kartı değişmez; metinde kartla aynı yazılmış bilgiler yer tutucuya çevrilir.</div>
+            </td></tr>`;
+        }
+
+        // Mevcut firmaya eşlenirse kart alanları gizlenir (kart değişmez)
+        function ytHedefGuncelle(el) {
+            const mevcut = (parseInt(el.value, 10) || 0) > 0;
+            const tr = $(`#tblFirmalar tr.yt-satir[data-yt="${$(el).data('co')}"]`);
+            tr.find('.yt-yeni').toggleClass('d-none', mevcut);
+            tr.find('.yt-mevcut').toggleClass('d-none', !mevcut);
+        }
+
+        // Firma kartına girilen e-posta, firmanın ilk seçili otomatik e-postalı kullanıcısına da verilir.
+        // E-posta girişte tek olmalı: aynı adres ikinci kullanıcıya verilmez, elle yazılan adrese dokunulmaz.
+        function epostaEsitle() {
+            const otomatikler = $('#tblKullanicilar .eposta[data-otomatik]').filter((_, el) => !$(el).data('elle'));
+            const kullanilan = new Set($('#tblKullanicilar .eposta').not(otomatikler).map((_, el) => el.value.trim().toLowerCase()).get());
+            otomatikler.each((_, el) => {
+                const co = $(el).data('co');
+                const yeniFirma = (parseInt($(`#tblFirmalar select.hedef-firma[data-co="${co}"]`).val(), 10) || 0) === 0;
+                const mail = ($(`#tblFirmalar tr.yt-satir[data-yt="${co}"] .yt-alan[data-kod="firma_email"]`).val() || '').trim();
+                const uygun = yeniFirma && mail.length <= 150 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)
+                    && $(el).closest('tr').find('.sec-kul').is(':checked') && !kullanilan.has(mail.toLowerCase());
+                if (uygun) kullanilan.add(mail.toLowerCase());
+                el.value = uygun ? mail : $(el).attr('data-otomatik');
+                $(el).closest('td').find('.eposta-not').text(uygun ? 'firma e-postası kullanılacak' : 'eski sistemde e-posta yok');
+            });
+        }
+
+        function ytDegerler() {
+            const sonuc = {};
+            $('#tblFirmalar tr.yt-satir').each((_, tr) => {
+                const alanlar = {};
+                $(tr).find('.yt-alan').each((_, el) => { alanlar[$(el).data('kod')] = el.value.trim(); });
+                sonuc[$(tr).data('yt')] = {
+                    cevir: $(tr).find('.yt-cevir').is(':checked') ? 1 : 0,
+                    alanlar: alanlar,
+                    il_id: parseInt($(tr).find('.yt-il').val(), 10) || 0
+                };
+            });
+            return sonuc;
         }
 
         /* ---------------- Taşıma ---------------- */
@@ -624,10 +706,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const firmaHedef = {};
             $('#tblFirmalar select.hedef-firma').each((_, el) => { firmaHedef[$(el).data('co')] = parseInt(el.value, 10) || 0; });
             const eslenen = firmalar.filter(id => firmaHedef[id] > 0).length;
+            const yerTutucu = ytDegerler();
             const kullanicilar = $('#tblKullanicilar tbody tr').filter((_, tr) => $(tr).find('.sec-kul').is(':checked:not(:disabled)'))
                 .map((_, tr) => ({
                     id: $(tr).data('id'),
                     email: $(tr).find('.eposta').val().trim(),
+                    otomatik: $(tr).find('.eposta').is('[data-otomatik]') && !$(tr).find('.eposta').data('elle') ? 1 : 0,
                     departman_id: $(tr).find('.departman').val()
                 })).get();
 
@@ -662,6 +746,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     formlar: formlar,
                     sms: smsler,
                     firma_hedef: JSON.stringify(firmaHedef),
+                    yer_tutucu: JSON.stringify(yerTutucu),
                     kullanicilar: JSON.stringify(kullanicilar)
                 }, r => {
                     if (!r.success) {
@@ -757,8 +842,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 table.ajax.reload();
             });
 
-            $('#kulTumu').on('change', function () { $('.sec-kul:not(:disabled)').prop('checked', this.checked); });
+            $('#kulTumu').on('change', function () { $('.sec-kul:not(:disabled)').prop('checked', this.checked); epostaEsitle(); });
             $('#formTumu').on('change', function () { $('.sec-form:not(:disabled)').prop('checked', this.checked); });
+            $('#tblFirmalar').on('change', 'select.hedef-firma', function () { ytHedefGuncelle(this); epostaEsitle(); });
+            $('#tblFirmalar').on('input', '.yt-alan[data-kod="firma_email"]', epostaEsitle);
+            $('#tblKullanicilar').on('change', '.sec-kul', epostaEsitle);
+            // Elle yazılan adres korunur; alan boşaltılırsa yeniden otomatik olur
+            $('#tblKullanicilar').on('change', '.eposta[data-otomatik]', function () { $(this).data('elle', this.value.trim() !== ''); epostaEsitle(); });
             $('#smsTumu').on('change', function () { $('.sec-sms:not(:disabled)').prop('checked', this.checked); });
             $('#btnTasi').on('click', tasi);
 

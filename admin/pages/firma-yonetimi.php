@@ -6,6 +6,8 @@
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/BelgeServis.php';
+require_once __DIR__ . '/../includes/EvrakSetServis.php';
+require_once __DIR__ . '/../includes/SertifikaServis.php';
 requireAuth();
 
 $user = Auth::user();
@@ -757,6 +759,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php include __DIR__ . '/../includes/footer.php'; ?>
     </div>
 
+    <?php
+    // Firma alanlarının kullanıldığı yerler: evrak/form değişkenleri (tanim_EvrakDegiskenleri) + sertifika
+    $alanKullanim = [];
+    foreach (EvrakSetServis::degiskenler($db) as $d) {
+        if ($d['evrak_degisken_kaynak'] !== 'firma') {
+            continue;
+        }
+        $kod = '{{' . $d['evrak_degisken_kod'] . '}}';
+        $alan = $d['evrak_degisken_kaynak_alan'];
+        $alanKullanim[EvrakSetServis::FIRMA_ALANLARI[$alan]['kolon'] ?? $alan][] = "Evrak setleri ve form onay metinlerinde $kod yer tutucusuyla kullanılır";
+        if ($d['evrak_degisken_yedek_alan']) {
+            $alanKullanim[$d['evrak_degisken_yedek_alan']][] = "$kod boşsa onun yerine kullanılır";
+        }
+    }
+    foreach (SertifikaServis::FIRMA_ALANLARI as $alan => $aciklama) {
+        $alanKullanim[$alan][] = $aciklama;
+    }
+    $alanBilgi = function ($alan) use ($alanKullanim) {
+        if (empty($alanKullanim[$alan])) {
+            return '';
+        }
+        $metin = implode('<br>', array_map(fn($s) => '• ' . htmlspecialchars($s), $alanKullanim[$alan]));
+        return ' <i class="bi bi-info-circle text-info" data-bs-toggle="tooltip" data-bs-html="true" data-bs-placement="right" title="'
+            . htmlspecialchars($metin) . '"></i>';
+    };
+    ?>
     <!-- Firma Modal -->
     <div class="modal fade" id="firmaModal" tabindex="-1" aria-labelledby="firmaModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-lg">
@@ -771,17 +799,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         <div class="row g-3">
                             <div class="col-md-6">
-                                <label for="firma_adi" class="form-label">Firma Adı <span class="text-danger">*</span></label>
+                                <label for="firma_adi" class="form-label">Firma Adı <span class="text-danger">*</span><?= $alanBilgi('firma_adi') ?></label>
                                 <input type="text" class="form-control" id="firma_adi" name="firma_adi" maxlength="200" required>
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_vkn_tc" class="form-label">VKN / TC Kimlik No</label>
+                                <label for="firma_vkn_tc" class="form-label">VKN / TC Kimlik No<?= $alanBilgi('firma_vkn_tc') ?></label>
                                 <input type="text" class="form-control" id="firma_vkn_tc" name="firma_vkn_tc" maxlength="11" inputmode="numeric" placeholder="10 veya 11 haneli">
                             </div>
 
                             <div class="col-md-12">
-                                <label for="firma_ticari_unvan" class="form-label">Firma Ticari Unvanı</label>
+                                <label for="firma_ticari_unvan" class="form-label">Firma Ticari Unvanı<?= $alanBilgi('firma_ticari_unvan') ?></label>
                                 <input type="text" class="form-control" id="firma_ticari_unvan" name="firma_ticari_unvan" maxlength="300">
                             </div>
 
@@ -793,32 +821,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </div>
 
                             <div class="col-md-12">
-                                <label for="firma_adres" class="form-label">Adres</label>
+                                <label for="firma_adres" class="form-label">Adres<?= $alanBilgi('firma_adres') ?></label>
                                 <textarea class="form-control" id="firma_adres" name="firma_adres" rows="2" maxlength="500"></textarea>
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_telefon" class="form-label">Telefon</label>
+                                <label for="firma_telefon" class="form-label">Telefon<?= $alanBilgi('firma_telefon') ?></label>
                                 <input type="text" class="form-control" id="firma_telefon" name="firma_telefon" maxlength="20">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_internet_sitesi" class="form-label">İnternet Sitesi</label>
+                                <label for="firma_internet_sitesi" class="form-label">İnternet Sitesi<?= $alanBilgi('firma_internet_sitesi') ?></label>
                                 <input type="text" class="form-control" id="firma_internet_sitesi" name="firma_internet_sitesi" maxlength="255" placeholder="https://">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_email" class="form-label">E-posta</label>
+                                <label for="firma_email" class="form-label">E-posta<?= $alanBilgi('firma_email') ?></label>
                                 <input type="email" class="form-control" id="firma_email" name="firma_email" maxlength="255">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_kep_adresi" class="form-label">KEP Adresi</label>
+                                <label for="firma_kep_adresi" class="form-label">KEP Adresi<?= $alanBilgi('firma_kep_adresi') ?></label>
                                 <input type="email" class="form-control" id="firma_kep_adresi" name="firma_kep_adresi" maxlength="255" placeholder="Varsa">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_il_id" class="form-label">İl</label>
+                                <label for="firma_il_id" class="form-label">İl<?= $alanBilgi('firma_il_id') ?></label>
                                 <select class="form-select" id="firma_il_id" name="firma_il_id" style="width: 100%;">
                                     <option value=""></option>
                                     <?php foreach ($db->fetchAll("SELECT il_id, il_adi FROM tanim_Iller WHERE il_durum = 1 ORDER BY il_adi") as $il): ?>
@@ -828,17 +856,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_basvuru_formu_linki" class="form-label">İlgili Kişi Başvuru Formu Linki</label>
+                                <label for="firma_basvuru_formu_linki" class="form-label">İlgili Kişi Başvuru Formu Linki<?= $alanBilgi('firma_basvuru_formu_linki') ?></label>
                                 <input type="text" class="form-control" id="firma_basvuru_formu_linki" name="firma_basvuru_formu_linki" maxlength="500" placeholder="https://">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_yetkili_ad_soyad" class="form-label">Yetkili İsim Soyisim</label>
+                                <label for="firma_yetkili_ad_soyad" class="form-label">Yetkili İsim Soyisim<?= $alanBilgi('firma_yetkili_ad_soyad') ?></label>
                                 <input type="text" class="form-control" id="firma_yetkili_ad_soyad" name="firma_yetkili_ad_soyad" maxlength="150">
                             </div>
 
                             <div class="col-md-6">
-                                <label for="firma_irtibat_kisisi" class="form-label">İrtibat Kişisi</label>
+                                <label for="firma_irtibat_kisisi" class="form-label">İrtibat Kişisi<?= $alanBilgi('firma_irtibat_kisisi') ?></label>
                                 <input type="text" class="form-control" id="firma_irtibat_kisisi" name="firma_irtibat_kisisi" maxlength="150">
                             </div>
 
@@ -1138,6 +1166,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 allowClear: true,
                 language: { noResults: () => 'Sonuç bulunamadı' }
             });
+
+            // Firma alanlarının kullanıldığı yerler
+            document.querySelectorAll('#firmaModal [data-bs-toggle="tooltip"]').forEach(el => new bootstrap.Tooltip(el));
 
             loadFirmaList();
             loadStats();
