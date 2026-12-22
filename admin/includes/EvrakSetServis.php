@@ -722,10 +722,56 @@ class EvrakSetServis {
             return null;
         }
         return $db->fetchOne("
-            SELECT evrak_set_id, evrak_set_dosya_yolu, evrak_set_dosya_adi
-            FROM dbo.Firma_EvrakSetleri
-            WHERE evrak_set_paylasim_kodu = ? AND Durum = 1
+            SELECT e.evrak_set_id, e.evrak_set_dosya_yolu, e.evrak_set_dosya_adi, e.evrak_set_dosya_boyut, e.evrak_set_sablonlar,
+                   CONVERT(VARCHAR(10), e.OlusturmaTarihi, 104) AS hazirlanma_tarihi,
+                   ISNULL(NULLIF(f.firma_ticari_unvan, N''), f.firma_adi) AS firma_unvan
+            FROM dbo.Firma_EvrakSetleri e
+            INNER JOIN dbo.Firmalar f ON f.firma_id = e.evrak_set_firma_id
+            WHERE e.evrak_set_paylasim_kodu = ? AND e.Durum = 1
         ", [$kod]) ?: null;
+    }
+
+    /**
+     * Setteki evraklar. ZIP içindeki sıra, evrak_set_sablonlar sırasıyla aynıdır (bkz. hazirla).
+     * Anahtar dosya adından üretilir; set yeniden hazırlansa da aynı evrakı gösterir.
+     *
+     * @return array [['anahtar','adi','dosya_adi','klasor','uzanti','boyut','sira'], ...]  (sira: ZIP dizini, tek dosyada null)
+     */
+    public static function evraklar($kayit, $tamYol) {
+        $dosyalar = [];
+        if (strtolower(pathinfo($tamYol, PATHINFO_EXTENSION)) === 'zip') {
+            $zip = new ZipArchive();
+            if ($zip->open($tamYol, ZipArchive::RDONLY) !== true) {
+                throw new Exception('Evrak seti açılamadı.');
+            }
+            for ($i = 0; $i < $zip->numFiles; $i++) {
+                $s = $zip->statIndex($i);
+                $dosyalar[] = [$s['name'], (int)$s['size'], $i];
+            }
+            $zip->close();
+        } else {
+            $dosyalar[] = [$kayit['evrak_set_dosya_adi'], (int)filesize($tamYol), null];
+        }
+
+        $adlar = array_column(json_decode($kayit['evrak_set_sablonlar'] ?? '[]', true) ?: [], 'adi');
+        $adlarUygun = count($adlar) === count($dosyalar);
+
+        $evraklar = [];
+        foreach ($dosyalar as $n => [$yol, $boyut, $sira]) {
+            $bolme = strrpos($yol, '/');
+            $dosyaAdi = $bolme === false ? $yol : substr($yol, $bolme + 1);
+            $nokta = strrpos($dosyaAdi, '.');
+            $evraklar[] = [
+                'anahtar'   => substr(sha1($yol), 0, 16),
+                'adi'       => $adlarUygun ? $adlar[$n] : ($nokta ? substr($dosyaAdi, 0, $nokta) : $dosyaAdi),
+                'dosya_adi' => $dosyaAdi,
+                'klasor'    => $bolme === false ? '' : substr($yol, 0, $bolme),
+                'uzanti'    => $nokta === false ? '' : strtolower(substr($dosyaAdi, $nokta + 1)),
+                'boyut'     => $boyut,
+                'sira'      => $sira,
+            ];
+        }
+        return $evraklar;
     }
 
     public static function sil($db, $firmaScopeIds, $permissions, $userId, $id) {
@@ -893,17 +939,30 @@ class EvrakSetServis {
     /**
      * Dosyayı indirme olarak gönderir
      */
-    public static function gonder($tamYol, $indirmeAdi, $mime) {
+    public static function gonder($tamYol, $indirmeAdi, $mime, $goster = false, $zipSira = null) {
+        $icerik = null;
+        if ($zipSira !== null) {
+            $zip = new ZipArchive();
+            $icerik = $zip->open($tamYol, ZipArchive::RDONLY) === true ? $zip->getFromIndex($zipSira) : false;
+            if ($icerik === false) {
+                throw new Exception('Evrak okunamadı.');
+            }
+            $zip->close();
+        }
         while (ob_get_level() > 0) {
             ob_end_clean();
         }
         header('Content-Type: ' . $mime);
-        header('Content-Length: ' . filesize($tamYol));
-        header('Content-Disposition: attachment; filename="' . rawurlencode($indirmeAdi) . '"; filename*=UTF-8\'\'' . rawurlencode($indirmeAdi));
+        header('Content-Length: ' . ($icerik === null ? filesize($tamYol) : strlen($icerik)));
+        header('Content-Disposition: ' . ($goster ? 'inline' : 'attachment') . '; filename="' . rawurlencode($indirmeAdi) . '"; filename*=UTF-8\'\'' . rawurlencode($indirmeAdi));
         header('X-Content-Type-Options: nosniff');
         header('Cache-Control: private, max-age=0, no-cache');
         header('Pragma: no-cache');
-        readfile($tamYol);
+        if ($icerik === null) {
+            readfile($tamYol);
+        } else {
+            echo $icerik;
+        }
         exit;
     }
 }

@@ -1009,7 +1009,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             Swal.fire({
                 icon: 'success',
                 title: 'Evrak seti hazır',
-                html: `<p class="mb-2">Bu linke sahip herkes, giriş yapmadan seti indirebilir. Set silinene kadar geçerlidir.${devralindi ? '<br><strong>Firmanın önceki linki değişmedi; artık bu güncel seti indirir.</strong>' : ''}</p>
+                html: `<p class="mb-2">Bu linke sahip herkes, giriş yapmadan evrakları inceleyip tek tek veya toplu indirebilir. Set silinene kadar geçerlidir.${devralindi ? '<br><strong>Firmanın önceki linki değişmedi; artık bu güncel seti açar.</strong>' : ''}</p>
                        <input type="text" class="form-control" id="paylasimLinki" value="${escapeHtml(url)}" readonly>`,
                 showCancelButton: true,
                 showDenyButton: !!setId,
