@@ -259,9 +259,10 @@ class BelgeServis {
      * Belge yükleme / güncelleme
      *
      * @param array $permissions Belge sayfası yetkileri (can_add / can_edit)
+     * @param bool $onayli true ise yüklenen dosya doğrudan onaylı kaydedilir (can_edit gerekir)
      * @return array ['success' => bool, 'message' => string]
      */
-    public static function kaydet($db, $firmaScopeIds, $permissions, $userId, $post, $files) {
+    public static function kaydet($db, $firmaScopeIds, $permissions, $userId, $post, $files, $onayli = false) {
         $belgeId = (int)($post['firma_belge_id'] ?? 0);
 
         if ($belgeId > 0 && empty($permissions['can_edit'])) {
@@ -269,6 +270,9 @@ class BelgeServis {
         }
         if ($belgeId == 0 && empty($permissions['can_add'])) {
             return ['success' => false, 'message' => 'Belge yükleme yetkiniz yok!'];
+        }
+        if ($onayli && empty($permissions['can_edit'])) {
+            return ['success' => false, 'message' => 'Onay işlemi yetkiniz yok!'];
         }
 
         $firmaId = (int)($post['firma_id'] ?? 0);
@@ -420,15 +424,15 @@ class BelgeServis {
         $varsayilan = $db->fetchOne("
             SELECT TOP 1 onay_durumu_id
             FROM dbo.tanim_BelgeOnayDurumlari
-            WHERE onay_durumu_varsayilan = 1 AND onay_durumu_durum = 1
+            WHERE " . ($onayli ? "onay_durumu_kod = 'ONAYLANDI'" : "onay_durumu_varsayilan = 1") . " AND onay_durumu_durum = 1
             ORDER BY onay_durumu_sira_no
         ");
 
-        if ($yeniKayitDosyalari && !$varsayilan) {
+        if (($yeniKayitDosyalari || $onayli) && !$varsayilan) {
             foreach ($kaydedilenler as $k) {
                 BelgeHelper::dosyaSil($k['firma_belge_dosya_yolu']);
             }
-            return ['success' => false, 'message' => 'Varsayılan onay durumu tanımlı değil!'];
+            return ['success' => false, 'message' => ($onayli ? 'Onaylandı' : 'Varsayılan onay') . ' durumu tanımlı değil!'];
         }
 
         $guncellendi = false;
@@ -442,12 +446,12 @@ class BelgeServis {
                 $guncelleData = array_merge($guncelleData, $kaydedilenler[0]);
                 $eskiDosyaYolu = $mevcut['firma_belge_dosya_yolu'];
 
-                // Dosya değiştiyse belge yeniden onaya düşer
+                // Dosya değiştiyse belge yeniden onaya düşer (onaylı yüklemede onaylı kalır)
                 if ($varsayilan) {
                     $guncelleData['firma_belge_onay_durumu_id'] = $varsayilan['onay_durumu_id'];
                     $guncelleData['firma_belge_onay_aciklama'] = null;
-                    $guncelleData['firma_belge_onaylayan_kullanici_id'] = null;
-                    $guncelleData['firma_belge_onay_tarihi'] = null;
+                    $guncelleData['firma_belge_onaylayan_kullanici_id'] = $onayli ? $userId : null;
+                    $guncelleData['firma_belge_onay_tarihi'] = $onayli ? date('Y-m-d H:i:s') : null;
                 }
             }
 
@@ -464,6 +468,10 @@ class BelgeServis {
         $data['firma_belge_olusturan_kullanici_id'] = $userId;
         if ($varsayilan) {
             $data['firma_belge_onay_durumu_id'] = $varsayilan['onay_durumu_id'];
+        }
+        if ($onayli) {
+            $data['firma_belge_onaylayan_kullanici_id'] = $userId;
+            $data['firma_belge_onay_tarihi'] = date('Y-m-d H:i:s');
         }
 
         $eklenen = 0;

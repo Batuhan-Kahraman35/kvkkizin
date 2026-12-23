@@ -49,6 +49,23 @@ $personelErisimi = !empty($personelPermissions['has_access']);
 $belgePermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'firma-belgeleri.php');
 $belgeErisimi = !empty($belgePermissions['has_access']);
 
+// Pasife alma tarihiyle birlikte yüklenen İptal Dilekçesi: onaylı kaydedildiği için ekleme + düzenleme yetkisi gerekir
+$iptalBelgeTipi = ($belgeErisimi && !empty($belgePermissions['can_add']) && !empty($belgePermissions['can_edit']))
+    ? $db->fetchOne("SELECT * FROM dbo.tanim_BelgeTipleri WHERE belge_tipi_kod = 'IPTAL' AND belge_tipi_durum = 1")
+    : null;
+
+/**
+ * Firmanın aktif İptal Dilekçesi kaydı
+ */
+$iptalBelgesiGetir = function ($firmaId) use ($db, $iptalBelgeTipi) {
+    return $db->fetchOne("
+        SELECT TOP 1 *
+        FROM dbo.Firma_Belgeleri
+        WHERE firma_id = ? AND belge_tipi_id = ? AND firma_belge_durum = 1
+        ORDER BY firma_belge_id DESC
+    ", [(int)$firmaId, $iptalBelgeTipi['belge_tipi_id']]);
+};
+
 // Form Yönetimi sayfası erişimi (satır bazlı form butonu için)
 $formPermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'form-yonetimi.php');
 $formErisimi = !empty($formPermissions['has_access']);
@@ -198,6 +215,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $firma = $db->fetchOne("SELECT *, CONVERT(VARCHAR(10), firma_pasif_tarihi, 23) AS firma_pasif_tarihi_str FROM Firmalar WHERE firma_id = ?", [$firmaid]);
+                if ($firma && $iptalBelgeTipi) {
+                    $iptalBelge = $iptalBelgesiGetir($firmaid);
+                    $firma['iptal_belge_id'] = $iptalBelge['firma_belge_id'] ?? null;
+                    $firma['iptal_belge_dosya_adi'] = $iptalBelge['firma_belge_dosya_adi'] ?? null;
+                }
                 echo json_encode(['success' => true, 'data' => $firma]);
                 break;
 
@@ -410,6 +432,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'firma_durum'                => $firmaDurum,
                     'firma_pasif_tarihi'         => $pasifTarihi ?: null,
                 ];
+
+                // İptal Dilekçesi firma kaydından önce yüklenir: dosya hatalıysa firma da kaydedilmez
+                $dilekceGeldi = ($_FILES['iptal_dilekcesi']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE;
+                if ($firmaid > 0 && $pasifTarihi !== '' && $dilekceGeldi) {
+                    if (!$iptalBelgeTipi) {
+                        echo json_encode(['success' => false, 'message' => 'İptal dilekçesi yükleme yetkiniz yok!']);
+                        break;
+                    }
+
+                    // Aktif dilekçe varsa dosyası yenilenir, diğer bilgileri korunur
+                    $iptalBelge = $iptalBelgesiGetir($firmaid) ?: [];
+                    $belgeSonuc = BelgeServis::kaydet($db, $firmaScopeIds, $belgePermissions, $user['kullanici_id'], [
+                        'firma_belge_id'                   => $iptalBelge['firma_belge_id'] ?? 0,
+                        'firma_id'                         => $firmaid,
+                        'belge_tipi_id'                    => $iptalBelgeTipi['belge_tipi_id'],
+                        'firma_belge_baslik'               => $iptalBelge['firma_belge_baslik'] ?? '',
+                        'firma_belge_aciklama'             => $iptalBelge['firma_belge_aciklama'] ?? '',
+                        'firma_belge_gecerlilik_baslangic' => substr($iptalBelge['firma_belge_gecerlilik_baslangic'] ?? '', 0, 10),
+                        'firma_belge_gecerlilik_bitis'     => substr($iptalBelge['firma_belge_gecerlilik_bitis'] ?? '', 0, 10),
+                        'firma_belge_durum'                => 1,
+                    ], ['belge_dosya' => $_FILES['iptal_dilekcesi']], true);
+
+                    if (!$belgeSonuc['success']) {
+                        echo json_encode(['success' => false, 'message' => 'İptal dilekçesi: ' . $belgeSonuc['message']]);
+                        break;
+                    }
+                }
 
                 if ($firmaid > 0) {
                     $data['firma_guncelleme_tarihi'] = date('Y-m-d H:i:s');
@@ -894,6 +943,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <input type="date" class="form-control" id="firma_pasif_tarihi" name="firma_pasif_tarihi">
                                 <div class="form-text">Bu tarihte firma otomatik pasife alınır; formlar, API ve giriş kapanır.</div>
                             </div>
+
+                            <?php if ($iptalBelgeTipi):
+                                $iptalFormatlar = array_filter(array_map('trim', explode(',', $iptalBelgeTipi['belge_tipi_izinli_formatlar'] ?? '')));
+                            ?>
+                            <div class="col-md-6 d-none" id="iptalDilekcesiAlani">
+                                <label for="iptal_dilekcesi" class="form-label"><?= htmlspecialchars($iptalBelgeTipi['belge_tipi_adi']) ?></label>
+                                <input type="file" class="form-control" id="iptal_dilekcesi" name="iptal_dilekcesi" accept="<?= htmlspecialchars(implode(',', array_map(fn($u) => '.' . $u, $iptalFormatlar))) ?>">
+                                <div class="form-text">Onaylı olarak kaydedilir. <?= $iptalFormatlar ? htmlspecialchars(strtoupper(implode(', ', $iptalFormatlar))) . ' • ' : '' ?>Maksimum <?= (int)$iptalBelgeTipi['belge_tipi_max_boyut_mb'] ?> MB</div>
+                                <div class="small mt-1 d-none" id="iptalDilekcesiMevcut">
+                                    <i class="bi bi-paperclip"></i> Mevcut: <a href="#" target="_blank" id="iptalDilekcesiLink"></a>
+                                    <span class="text-muted d-block">Yeni dosya seçerseniz eskisi silinir.</span>
+                                </div>
+                            </div>
+                            <?php endif; ?>
                         </div>
 
                     </div>
@@ -1167,6 +1230,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 language: { noResults: () => 'Sonuç bulunamadı' }
             });
 
+            $('#firma_pasif_tarihi').on('input change', iptalDilekcesiGoster);
+
             // Firma alanlarının kullanıldığı yerler
             document.querySelectorAll('#firmaModal [data-bs-toggle="tooltip"]').forEach(el => new bootstrap.Tooltip(el));
 
@@ -1421,6 +1486,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#firma_ust_firma_id').val('').trigger('change.select2');
             $('#firma_il_id').val('').trigger('change.select2');
             document.getElementById('firmaModalLabel').textContent = 'Yeni Firma Ekle';
+            $('#iptalDilekcesiMevcut').addClass('d-none');
+            iptalDilekcesiGoster();
+        }
+
+        // İptal Dilekçesi alanı yalnız düzenlemede ve pasife alınma tarihi doluyken görünür
+        function iptalDilekcesiGoster() {
+            const goster = !!$('#firma_id').val() && !!$('#firma_pasif_tarihi').val();
+            $('#iptalDilekcesiAlani').toggleClass('d-none', !goster);
+            if (!goster) $('#iptal_dilekcesi').val('');
         }
 
         function yeniFirma() {
@@ -1487,6 +1561,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         document.getElementById('firma_max_kullanici_sayisi').value = firma.firma_max_kullanici_sayisi ?? 0;
                         document.getElementById('firma_durum').checked = firma.firma_durum == 1;
                         document.getElementById('firma_pasif_tarihi').value = firma.firma_pasif_tarihi_str || '';
+                        if (firma.iptal_belge_id) {
+                            $('#iptalDilekcesiLink').text(firma.iptal_belge_dosya_adi || 'Dosya yok')
+                                .attr('href', `/admin/belge-indir.php?id=${firma.iptal_belge_id}&onizle=1`);
+                            $('#iptalDilekcesiMevcut').removeClass('d-none');
+                        }
+                        iptalDilekcesiGoster();
 
                         document.getElementById('firmaModalLabel').textContent = 'Firma Düzenle';
 
