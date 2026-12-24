@@ -490,7 +490,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     FROM SmsHesaplari h
                     INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
                     INNER JOIN SmsOperatorleri o ON h.sms_hesap_operator_id = o.sms_operator_id
-                    WHERE (h.Durum = 1 OR h.sms_hesap_asama_id = ?) AND $scopeSql
+                    WHERE (h.Durum = 1 OR (h.sms_hesap_asama_id = ? AND " . SmsAktivasyon::IPTAL_DEGIL_SQL . ")) AND $scopeSql
                     ORDER BY f.firma_adi, h.sms_hesap_varsayilan DESC, h.sms_hesap_kullanici_adi
                 ", array_merge([SmsAktivasyon::asamaId($db, SmsAktivasyon::TEST_EDILECEK)], $scopeParams));
                 echo json_encode(['success' => true, 'data' => $hesaplar]);
@@ -597,6 +597,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 // Aktivasyon süreci: süreçte olsun olmasın en az bir SMS giderse hesap Tamamlandı olur;
                 // test aşamasında hiç gitmezse evrak aşamasına döner. Operatöre ulaşılamadıysa (http_kod 0) aşama değişmez.
+                // İptal firmada (pasife alınma tarihi girilmiş) süreç işletilmez.
                 $testAsamasinda = (int)$hesap['sms_hesap_asama_id'] === SmsAktivasyon::asamaId($db, SmsAktivasyon::TEST_EDILECEK);
                 $evrakAsamasi   = SmsAktivasyon::asamaId($db, SmsAktivasyon::EVRAK_BEKLENIYOR);
                 $tamamlandi     = (int)$hesap['sms_hesap_asama_id'] === SmsAktivasyon::asamaId($db, SmsAktivasyon::TAMAMLANDI);
@@ -604,7 +605,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $surec = null;
                 $evrakOner = false;
                 try {
-                    if (!$tamamlandi && $basarili > 0) {
+                    if (SmsAktivasyon::iptalMi($db, $hesap['sms_hesap_firma_id'])) {
+                        // Aşama ve hesap durumu olduğu gibi kalır
+                    } elseif (!$tamamlandi && $basarili > 0) {
                         $belgeAdet = SmsAktivasyon::bitir($db, $hesap, $user['kullanici_id']);
                         $surec = 'Aktivasyon tamamlandı, hesap aktif.' . ($belgeAdet ? " $belgeAdet belge onaylandı." : '');
                     } elseif ($testAsamasinda && $reddedildi) {
@@ -825,6 +828,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ", [$id]);
                 if (!$hesap || !$firmaKapsamdaMi($hesap['sms_hesap_firma_id'])) {
                     echo json_encode(['success' => false, 'message' => 'Hesap bulunamadı!']);
+                    break;
+                }
+
+                if (SmsAktivasyon::iptalMi($db, $hesap['sms_hesap_firma_id'])) {
+                    echo json_encode(['success' => false, 'message' => 'Firmanın pasife alınma tarihi girilmiş, aktivasyon süreci işletilmez!']);
                     break;
                 }
 
@@ -1532,7 +1540,7 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
                     : '<span class="text-muted">-</span>';
 
                 let islemler = `<button class="btn btn-sm btn-info" onclick="testEt(${h.sms_hesap_id})" title="Bağlantı Testi / Kredi Sorgula"><i class="bi bi-plug"></i></button>`;
-                if (permissions.canEdit && (h.Durum || h.sms_hesap_asama_kod === 'TEST_EDILECEK')) {
+                if (permissions.canEdit && (h.Durum || (h.sms_hesap_asama_kod === 'TEST_EDILECEK' && !h.iptal_tarihi))) {
                     islemler += ` <button class="btn btn-sm btn-success" onclick="testSmsAc(${h.sms_hesap_id})" title="Test SMS Gönder"><i class="bi bi-send"></i></button>`;
                 }
                 if (permissions.krediYukle) {

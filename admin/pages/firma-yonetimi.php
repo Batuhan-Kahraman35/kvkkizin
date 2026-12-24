@@ -507,6 +507,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         echo json_encode(['success' => false, 'message' => 'SMS hesabı ekleme yetkiniz yok!']);
                         break;
                     }
+                    if ($pasifTarihi !== '') {
+                        echo json_encode(['success' => false, 'message' => 'Pasife alınma tarihi girilen firmada SMS aktivasyon süreci başlatılamaz, SMS bölümünü boş bırakın.']);
+                        break;
+                    }
                     if ($firmaid > 0 && $db->fetchOne("SELECT TOP 1 sms_hesap_id FROM SmsHesaplari WHERE sms_hesap_firma_id = ?", [$firmaid])) {
                         echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı zaten var, SMS Hesapları sayfasından düzenleyin.']);
                         break;
@@ -1678,7 +1682,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 if (permissions.canViewSms) {
                     // SMS hesabı olmayan firmada düzenleme penceresindeki SMS bölümüne yönlendirir
-                    const hesapEkle = permissions.canEdit && permissions.smsEkle
+                    const hesapEkle = permissions.canEdit && permissions.smsEkle && !firma.firma_pasif_tarihi
                         ? `<span class="d-none">999</span><button type="button" class="btn btn-sm btn-outline-secondary text-nowrap" onclick="editFirma(${firma.firma_id})"><i class="bi bi-plus-circle"></i> SMS Hesabı Ekle</button>`
                         : '<span class="d-none">999</span><span class="text-muted">-</span>';
                     satir.splice(3, 0, firma.sms_hesap_id ? asamaHucre(firma) : hesapEkle);

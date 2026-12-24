@@ -4,6 +4,7 @@
  *
  * Yeni ve askıdaki hesaplar aynı aşamalardan geçer (tanim_SmsHesapAsamalari).
  * Aşama SmsHesaplari.sms_hesap_asama_id kolonunda tutulur; NULL veya TAMAMLANDI = hesap süreçte değil.
+ * Pasife alınma tarihi girilmiş firma (iptal) süreçte sayılmaz; aşama silinmez, tarih kaldırılırsa kaldığı yerden sürer.
  */
 
 class SmsAktivasyon {
@@ -13,8 +14,11 @@ class SmsAktivasyon {
     const TEST_EDILECEK   = 'TEST_EDILECEK';
     const TAMAMLANDI      = 'TAMAMLANDI';
 
+    /** Firma iptal değil: pasife alınma tarihi girilmemiş (h = SmsHesaplari) */
+    const IPTAL_DEGIL_SQL = "NOT EXISTS (SELECT 1 FROM dbo.Firmalar p WHERE p.firma_id = h.sms_hesap_firma_id AND p.firma_pasif_tarihi IS NOT NULL)";
+
     /** Hesap süreçte mi (h = SmsHesaplari) */
-    const SURECTE_SQL = "h.sms_hesap_asama_id IN (SELECT sms_hesap_asama_id FROM dbo.tanim_SmsHesapAsamalari WHERE sms_hesap_asama_kod <> 'TAMAMLANDI')";
+    const SURECTE_SQL = "h.sms_hesap_asama_id IN (SELECT sms_hesap_asama_id FROM dbo.tanim_SmsHesapAsamalari WHERE sms_hesap_asama_kod <> 'TAMAMLANDI') AND " . self::IPTAL_DEGIL_SQL;
 
     /** Liste kolonları: h = SmsHesaplari, a = tanim_SmsHesapAsamalari */
     const KOLON_SQL = "
@@ -26,7 +30,8 @@ class SmsAktivasyon {
         DATEDIFF(DAY, h.sms_hesap_asama_tarihi, GETDATE()) as asama_gun,
         CONVERT(VARCHAR(10), h.sms_hesap_asama_tarihi, 104) as asama_tarihi,
         CONVERT(VARCHAR(10), h.sms_hesap_hatirlatma_tarihi, 104) as hatirlatma,
-        CASE WHEN h.sms_hesap_hatirlatma_tarihi <= CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END as hatirlatma_geldi";
+        CASE WHEN h.sms_hesap_hatirlatma_tarihi <= CAST(GETDATE() AS DATE) THEN 1 ELSE 0 END as hatirlatma_geldi,
+        (SELECT CONVERT(VARCHAR(10), p.firma_pasif_tarihi, 104) FROM dbo.Firmalar p WHERE p.firma_id = h.sms_hesap_firma_id) as iptal_tarihi";
 
     /**
      * Aktivasyon filtresi (h = SmsHesaplari): surecte | hatirlatma | aşama ID
@@ -40,7 +45,14 @@ class SmsAktivasyon {
         if ($asama === 'hatirlatma') {
             return [self::SURECTE_SQL . " AND h.sms_hesap_hatirlatma_tarihi <= CAST(GETDATE() AS DATE)", []];
         }
-        return ["h.sms_hesap_asama_id = ?", [(int)$asama]];
+        return ["h.sms_hesap_asama_id = ? AND " . self::IPTAL_DEGIL_SQL, [(int)$asama]];
+    }
+
+    /**
+     * Firma iptal mi: pasife alınma tarihi girilmişse aktivasyon süreci işletilmez
+     */
+    public static function iptalMi($db, $firmaId) {
+        return (bool)$db->fetchOne("SELECT firma_id FROM dbo.Firmalar WHERE firma_id = ? AND firma_pasif_tarihi IS NOT NULL", [(int)$firmaId]);
     }
 
     /**

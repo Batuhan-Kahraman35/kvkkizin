@@ -411,6 +411,10 @@
 
         // Liste hücresi: aşama, kimden beklendiği, kaç gündür beklediği ve hatırlatma
         function asamaHucre(h) {
+            // Pasife alınma tarihi girilmiş firmada süreç takip edilmez
+            if (h.iptal_tarihi) {
+                return `<span class="d-none">999</span><span class="badge text-bg-secondary">İptal</span><br><small class="text-muted">${escapeHtml(h.iptal_tarihi)}</small>`;
+            }
             // Gizli sıra no: kolon aşama sırasına göre dizilir, süreçte olmayanlar sonda
             let asama = '<span class="d-none">999</span><span class="text-muted">-</span>';
             if (h.sms_hesap_asama_adi) {
