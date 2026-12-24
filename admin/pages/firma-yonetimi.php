@@ -8,6 +8,9 @@ require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/BelgeServis.php';
 require_once __DIR__ . '/../includes/EvrakSetServis.php';
 require_once __DIR__ . '/../includes/SertifikaServis.php';
+require_once __DIR__ . '/../includes/SmsPanel.php';
+require_once __DIR__ . '/../includes/SmsAktivasyon.php';
+require_once __DIR__ . '/../includes/SmsPanelGonderim.php';
 requireAuth();
 
 $user = Auth::user();
@@ -75,6 +78,16 @@ $evrakErisimi = !empty($evrakPermissions['can_add']);
 // SMS Hesapları sayfası erişimi (kredi hücresinin bağlantı olması için)
 $smsPermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'sms-hesaplari.php');
 $smsErisimi = !empty($smsPermissions['has_access']);
+$smsEkleyebilir = $smsErisimi && !empty($smsPermissions['can_add']);
+
+// SMS aktivasyon kolonu ve penceresi (sms-aktivasyon-modal.php)
+$asamalar = $smsErisimi ? SmsAktivasyon::asamalar($db) : [];
+$asamaDuzenlenebilir = $smsErisimi && !empty($smsPermissions['can_edit']);
+$grubaGonderebilir = $asamaDuzenlenebilir && PageAuth::firmaScopeIds($smsPermissions, $user['firma_id'] ?? null) === null;
+$paneleGonderebilir = $grubaGonderebilir;
+
+// Operatör panelinden bilgi bulma: yalnız tüm firmaları gören ve SMS hesaplarına erişen kullanıcılar
+$panelBulabilir = $firmaScopeIds === null && !$sadeceKendiKayitlari && $smsErisimi && !empty($permissions['can_edit']);
 
 /**
  * Verilen firma id kullanıcının kapsamında mı?
@@ -166,6 +179,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
+                // SMS aktivasyon filtresi
+                $asama = $_POST['asama'] ?? '';
+                if ($asama !== '' && $smsErisimi) {
+                    [$asamaSql, $asamaParams] = SmsAktivasyon::filtreSql($asama);
+                    $whereConditions[] = "EXISTS (SELECT 1 FROM SmsHesaplari h WHERE h.sms_hesap_firma_id = f.firma_id AND $asamaSql)";
+                    $params = array_merge($params, $asamaParams);
+                }
+
                 $whereClause = implode(" AND ", $whereConditions);
                 $belgeOzetSql = BelgeServis::firmaOzetSql();
 
@@ -194,12 +215,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         (SELECT SUM(sh.sms_hesap_kredi) FROM SmsHesaplari sh WHERE sh.sms_hesap_firma_id = f.firma_id AND sh.Durum = 1) as sms_kredi,
                         (SELECT CONVERT(VARCHAR(19), MAX(sh.sms_hesap_kredi_tarihi), 120) FROM SmsHesaplari sh WHERE sh.sms_hesap_firma_id = f.firma_id AND sh.Durum = 1) as sms_kredi_tarihi,
                         $belgeOzetSql,
+                        akt.*,
                         CONVERT(VARCHAR(19), f.firma_olusturma_tarihi, 120) as firma_olusturma_tarihi,
                         ko.kullanici_ad + ' ' + ko.kullanici_soyad as olusturan_kullanici,
                         CONVERT(VARCHAR(19), f.firma_guncelleme_tarihi, 120) as firma_guncelleme_tarihi
                     FROM Firmalar f
                     LEFT JOIN Firmalar uf ON f.firma_ust_firma_id = uf.firma_id
                     LEFT JOIN kullanicilar ko ON f.firma_olusturan_kullanici_id = ko.kullanici_id
+                    OUTER APPLY (
+                        -- Firmanın süreçteki hesabı, yoksa varsayılan hesabı
+                        SELECT TOP 1 h.sms_hesap_id, " . SmsAktivasyon::KOLON_SQL . "
+                        FROM SmsHesaplari h
+                        LEFT JOIN dbo.tanim_SmsHesapAsamalari a ON h.sms_hesap_asama_id = a.sms_hesap_asama_id
+                        WHERE h.sms_hesap_firma_id = f.firma_id
+                        ORDER BY CASE WHEN " . SmsAktivasyon::SURECTE_SQL . " THEN 0 ELSE 1 END, h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
+                    ) akt
                     WHERE $whereClause
                     ORDER BY f.firma_adi
                 ", $params);
@@ -220,7 +250,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $firma['iptal_belge_id'] = $iptalBelge['firma_belge_id'] ?? null;
                     $firma['iptal_belge_dosya_adi'] = $iptalBelge['firma_belge_dosya_adi'] ?? null;
                 }
+                $firma['sms_hesap_var'] = (bool)$db->fetchOne("SELECT TOP 1 sms_hesap_id FROM SmsHesaplari WHERE sms_hesap_firma_id = ?", [$firmaid]);
                 echo json_encode(['success' => true, 'data' => $firma]);
+                break;
+
+            case 'panel_bul':
+                // Firmanın SMS kullanıcı adıyla operatör panelinde arar; kayıt yazmaz, değerler formda gösterilir
+                $firmaid = (int)($_POST['firma_id'] ?? 0);
+                if (!$panelBulabilir || !$firmaKapsamdaMi($firmaid)) {
+                    echo json_encode(['success' => false, 'message' => 'Bu işlem için yetkiniz yok!']);
+                    break;
+                }
+
+                $smsHesap = $db->fetchOne("
+                    SELECT TOP 1 h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
+                    FROM SmsHesaplari h
+                    INNER JOIN SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
+                    WHERE h.sms_hesap_firma_id = ? AND h.sms_hesap_kullanici_adi <> ''
+                    ORDER BY h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
+                ", [$firmaid]);
+                if (!$smsHesap) {
+                    echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı yok, panelde aranamaz.']);
+                    break;
+                }
+                $panel = SmsPanel::getir($smsHesap['sms_hesap_operator_id']);
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => $smsHesap['sms_operator_adi'] . ' için panel bağlantısı tanımlı değil.']);
+                    break;
+                }
+
+                $sonuc = SmsPanel::firmaKarti($panel, $smsHesap['sms_hesap_kullanici_adi'], $firmaid);
+                if (!$sonuc['success']) {
+                    echo json_encode(['success' => false, 'message' => $smsHesap['sms_operator_adi'] . ': ' . $sonuc['message']]);
+                    break;
+                }
+                $k = $sonuc['kart'];
+                echo json_encode(['success' => true, 'data' => [
+                    'kullanici_adi' => $smsHesap['sms_hesap_kullanici_adi'],
+                    'unvan'         => $k['unvan'],
+                    'vkn_firma'     => $k['vkn_firma'],
+                    'alanlar'       => [
+                        'firma_vkn_tc'           => $k['vkn_firma'] === null ? $k['vkn'] : '',
+                        'firma_ticari_unvan'     => mb_substr($k['unvan'], 0, 300),
+                        'firma_adres'            => mb_substr($k['adres'], 0, 500),
+                        'firma_telefon'          => $k['telefon'],
+                        'firma_email'            => $k['email'],
+                        'firma_il_id'            => $k['il_id'],
+                        'firma_yetkili_ad_soyad' => mb_substr($k['yetkili_ad'], 0, 150),
+                    ],
+                ]]);
                 break;
 
             case 'ust_firma_list':
@@ -278,6 +356,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $firmaAdi = trim($_POST['firma_adi'] ?? '');
                 if ($firmaAdi === '') {
                     echo json_encode(['success' => false, 'message' => 'Firma adı zorunludur!']);
+                    break;
+                }
+
+                $firmaTurId = (int)($_POST['firma_tur_id'] ?? 0);
+                if (!$db->fetchOne("SELECT firma_tur_id FROM dbo.tanim_FirmaTurleri WHERE firma_tur_id = ? AND Durum = 1", [$firmaTurId])) {
+                    echo json_encode(['success' => false, 'message' => 'Firma türü seçmelisiniz!']);
                     break;
                 }
 
@@ -413,9 +497,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
+                // SMS bölümü (isteğe bağlı): doldurulursa aktivasyon süreci başlar
+                $smsOperatorId   = (int)($_POST['sms_operator_id'] ?? 0);
+                $smsKullaniciAdi = trim($_POST['sms_kullanici_adi'] ?? '');
+                $smsGonderici    = trim($_POST['sms_gonderici'] ?? '');
+                $smsAcilacak     = $smsOperatorId > 0 || $smsKullaniciAdi !== '' || $smsGonderici !== '';
+                if ($smsAcilacak) {
+                    if (!$smsEkleyebilir) {
+                        echo json_encode(['success' => false, 'message' => 'SMS hesabı ekleme yetkiniz yok!']);
+                        break;
+                    }
+                    if ($firmaid > 0 && $db->fetchOne("SELECT TOP 1 sms_hesap_id FROM SmsHesaplari WHERE sms_hesap_firma_id = ?", [$firmaid])) {
+                        echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı zaten var, SMS Hesapları sayfasından düzenleyin.']);
+                        break;
+                    }
+                    $smsHata = SmsAktivasyon::yeniHesapHatasi($db, $smsOperatorId, $smsKullaniciAdi, $smsGonderici);
+                    if ($smsHata !== null) {
+                        echo json_encode(['success' => false, 'message' => $smsHata]);
+                        break;
+                    }
+                }
+
                 $data = [
                     'firma_ust_firma_id'         => $ustFirmaId,
                     'firma_adi'                  => $firmaAdi,
+                    'firma_tur_id'               => $firmaTurId,
                     'firma_vkn_tc'               => $vknTc,
                     'firma_ticari_unvan'         => trim($_POST['firma_ticari_unvan'] ?? '') ?: null,
                     'firma_adres'                => trim($_POST['firma_adres'] ?? '') ?: null,
@@ -460,19 +566,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
-                if ($firmaid > 0) {
-                    $data['firma_guncelleme_tarihi'] = date('Y-m-d H:i:s');
-                    $data['firma_guncelleyen_kullanici_id'] = $user['kullanici_id'];
-
-                    $result = $db->update('Firmalar', $data, ['firma_id' => $firmaid]);
-                    echo json_encode(['success' => $result, 'message' => $result ? 'Firma başarıyla güncellendi' : 'Güncelleme hatası']);
-                } else {
-                    $data['firma_olusturma_tarihi'] = date('Y-m-d H:i:s');
-                    $data['firma_olusturan_kullanici_id'] = $user['kullanici_id'];
-
-                    $result = $db->insert('Firmalar', $data);
-                    echo json_encode(['success' => $result, 'message' => $result ? 'Firma başarıyla eklendi' : 'Ekleme hatası']);
+                // Firma ve SMS hesabı birlikte yazılır; biri hata verirse ikisi de geri alınır
+                $conn = $db->getConnection();
+                if ($smsAcilacak && !sqlsrv_begin_transaction($conn)) {
+                    throw new Exception('İşlem başlatılamadı');
                 }
+                try {
+                    if ($firmaid > 0) {
+                        $data['firma_guncelleme_tarihi'] = date('Y-m-d H:i:s');
+                        $data['firma_guncelleyen_kullanici_id'] = $user['kullanici_id'];
+
+                        $result = $db->update('Firmalar', $data, ['firma_id' => $firmaid]);
+                        $mesaj = $result ? 'Firma başarıyla güncellendi' : 'Güncelleme hatası';
+                    } else {
+                        $data['firma_olusturma_tarihi'] = date('Y-m-d H:i:s');
+                        $data['firma_olusturan_kullanici_id'] = $user['kullanici_id'];
+
+                        $result = $db->insert('Firmalar', $data);
+                        $mesaj = $result ? 'Firma başarıyla eklendi' : 'Ekleme hatası';
+                    }
+
+                    if ($smsAcilacak) {
+                        if (!$result) {
+                            throw new Exception($mesaj);
+                        }
+                        SmsAktivasyon::hesapAc($db, $firmaid > 0 ? $firmaid : (int)$result, $smsOperatorId, $smsKullaniciAdi, $smsGonderici, $user['kullanici_id']);
+                        if (!sqlsrv_commit($conn)) {
+                            throw new Exception('İşlem tamamlanamadı');
+                        }
+                        $mesaj .= ', SMS aktivasyon süreci başladı';
+                    }
+                } catch (Throwable $e) {
+                    if ($smsAcilacak) {
+                        sqlsrv_rollback($conn);
+                    }
+                    throw $e;
+                }
+                echo json_encode(['success' => $result, 'message' => $mesaj]);
                 break;
 
             case 'delete':
@@ -755,6 +885,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             <option value="tam">Belgeleri Tam</option>
                                         </select>
                                     </div>
+                                    <?php if ($smsErisimi): ?>
+                                    <div class="col-md-3">
+                                        <label class="form-label">SMS Aktivasyonu</label>
+                                        <select class="form-select select2-filter" name="asama" id="filter_asama">
+                                            <option value="">Tümü</option>
+                                            <option value="surecte">Süreçte olanlar</option>
+                                            <option value="hatirlatma">Hatırlatması gelenler</option>
+                                            <?php foreach ($asamalar as $a): ?>
+                                            <option value="<?= (int)$a['sms_hesap_asama_id'] ?>"><?= htmlspecialchars($a['sms_hesap_asama_adi']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <?php endif; ?>
                                     <?php endif; ?>
                                     <div class="col-md-12">
                                         <button type="submit" class="btn btn-primary">
@@ -788,6 +931,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <th>Firma Adı</th>
                                         <th>Ticari Unvan</th>
                                         <th>SMS Kredisi</th>
+                                        <?php if ($smsErisimi): ?>
+                                        <th>Aktivasyon</th>
+                                        <?php endif; ?>
                                         <th>Alt Firma</th>
                                         <th>Kullanıcı</th>
                                         <?php if ($belgeErisimi): ?>
@@ -846,6 +992,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <div class="modal-body">
                         <input type="hidden" id="firma_id" name="firma_id" value="">
 
+                        <?php if ($panelBulabilir): ?>
+                        <div class="d-none mb-3" id="panelBulAlani">
+                            <div class="text-end">
+                                <button type="button" class="btn btn-sm btn-outline-primary" id="btnPanelBul" title="SMS kullanıcı adıyla operatör panelinde arar, yalnız boş alanları doldurur">
+                                    <i class="bi bi-search"></i> Eksikleri Panelden Bul
+                                </button>
+                            </div>
+                            <div class="small mt-2" id="panelBulSonuc"></div>
+                        </div>
+                        <?php endif; ?>
+
                         <div class="row g-3">
                             <div class="col-md-6">
                                 <label for="firma_adi" class="form-label">Firma Adı <span class="text-danger">*</span><?= $alanBilgi('firma_adi') ?></label>
@@ -862,12 +1019,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <input type="text" class="form-control" id="firma_ticari_unvan" name="firma_ticari_unvan" maxlength="300">
                             </div>
 
-                            <div class="col-md-12">
+                            <div class="col-md-6">
+                                <label for="firma_tur_id" class="form-label">Firma Türü <span class="text-danger">*</span></label>
+                                <select class="form-select" id="firma_tur_id" name="firma_tur_id" required style="width: 100%;">
+                                    <option value=""></option>
+                                    <?php foreach ($db->fetchAll("SELECT firma_tur_id, firma_tur_adi FROM dbo.tanim_FirmaTurleri WHERE Durum = 1 ORDER BY firma_tur_sira_no") as $tur): ?>
+                                    <option value="<?= (int)$tur['firma_tur_id'] ?>"><?= htmlspecialchars($tur['firma_tur_adi']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <div class="form-text">İstenen evraklar buna göre belirlenir</div>
+                            </div>
+
+                            <div class="col-md-6">
                                 <label for="firma_ust_firma_id" class="form-label">Üst Firma</label>
                                 <select class="form-select" id="firma_ust_firma_id" name="firma_ust_firma_id" style="width: 100%;">
                                     <option value="">Yok (Ana Firma)</option>
                                 </select>
                             </div>
+
+                            <?php if ($smsEkleyebilir): ?>
+                            <fieldset class="col-md-12" id="smsBolumu">
+                            <div class="border rounded p-3">
+                                <h6><i class="bi bi-chat-dots"></i> SMS Hesabı <small class="text-muted">(isteğe bağlı)</small></h6>
+                                <div class="row g-3">
+                                    <div class="col-md-4">
+                                        <label for="sms_operator_id" class="form-label">Operatör</label>
+                                        <select class="form-select" id="sms_operator_id" name="sms_operator_id" style="width: 100%;">
+                                            <option value=""></option>
+                                            <?php foreach ($db->fetchAll("SELECT sms_operator_id, sms_operator_adi FROM SmsOperatorleri WHERE Durum = 1 ORDER BY sms_operator_sira, sms_operator_adi") as $op): ?>
+                                            <option value="<?= (int)$op['sms_operator_id'] ?>"><?= htmlspecialchars($op['sms_operator_adi']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-4">
+                                        <label for="sms_kullanici_adi" class="form-label">Kullanıcı Adı</label>
+                                        <input type="text" class="form-control" id="sms_kullanici_adi" name="sms_kullanici_adi" maxlength="150" autocomplete="off">
+                                    </div>
+                                    <div class="col-md-4">
+                                        <label for="sms_gonderici" class="form-label">Gönderici Başlığı</label>
+                                        <input type="text" class="form-control" id="sms_gonderici" name="sms_gonderici" maxlength="20" autocomplete="off">
+                                    </div>
+                                </div>
+                                <div class="form-text">Doldurulursa hesap pasif eklenir ve SMS Hesapları'nda aktivasyon süreci başlar.</div>
+                            </div>
+                            </fieldset>
+                            <?php endif; ?>
 
                             <div class="col-md-12">
                                 <label for="firma_adres" class="form-label">Adres<?= $alanBilgi('firma_adres') ?></label>
@@ -1149,6 +1345,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.all.min.js"></script>
     <script src="/Admin/assets/js/custom.js"></script>
+    <?php if ($smsErisimi) { include __DIR__ . '/../includes/sms-aktivasyon-modal.php'; } ?>
 
     <script>
         let firmaModal;
@@ -1172,6 +1369,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             canViewPersonel: <?= $personelErisimi ? 'true' : 'false' ?>,
             canViewBelge: <?= $belgeErisimi ? 'true' : 'false' ?>,
             canViewSms: <?= $smsErisimi ? 'true' : 'false' ?>,
+            smsEkle: <?= $smsEkleyebilir ? 'true' : 'false' ?>,
             formErisimi: <?= $formErisimi ? 'true' : 'false' ?>,
             evrakErisimi: <?= $evrakErisimi ? 'true' : 'false' ?>,
             belgeAdd: <?= !empty($belgePermissions['can_add']) ? 'true' : 'false' ?>,
@@ -1198,7 +1396,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 },
                 order: [[0, 'asc']],
                 columnDefs: [
-                    { orderable: false, targets: permissions.canViewBelge ? [5, 7] : [6] }
+                    // Belgeler ve İşlemler sıralanmaz; Aktivasyon kolonu varsa numaralar bir kayar
+                    { orderable: false, targets: (permissions.canViewBelge ? [5, 7] : [6]).map(i => permissions.canViewSms ? i + 1 : i) }
                 ],
                 pageLength: 25,
                 lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, "Tümü"]]
@@ -1230,6 +1429,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 language: { noResults: () => 'Sonuç bulunamadı' }
             });
 
+            $('#firma_tur_id, #sms_operator_id').select2({
+                theme: 'bootstrap-5',
+                width: '100%',
+                dropdownParent: $('#firmaModal'),
+                placeholder: 'Seçiniz...',
+                allowClear: true,
+                language: { noResults: () => 'Sonuç bulunamadı' }
+            });
+
+            $('#btnPanelBul').on('click', panelBul);
             $('#firma_pasif_tarihi').on('input change', iptalDilekcesiGoster);
 
             // Firma alanlarının kullanıldığı yerler
@@ -1253,7 +1462,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ust_firma_id: $('#filter_ust_firma_id').val(),
                     tip: $('#filter_tip').val(),
                     status: $('#filter_status').val(),
-                    belge_durumu: $('#filter_belge_durumu').val()
+                    belge_durumu: $('#filter_belge_durumu').val(),
+                    asama: $('#filter_asama').val()
                 };
 
                 Object.keys(currentfilters).forEach(key => {
@@ -1277,7 +1487,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Alt firma hücresinden: üst firma filtresini bu firmaya ayarla
         function altFirmalariGoster(firmaId) {
             $('#filter_ust_firma_id').val(String(firmaId)).trigger('change.select2');
-            $('#filter_tip, #filter_search, #filter_status, #filter_belge_durumu').val('').trigger('change.select2');
+            $('#filter_tip, #filter_search, #filter_status, #filter_belge_durumu, #filter_asama').val('').trigger('change.select2');
             $('#filterCard').collapse('show');
 
             currentfilters = { ust_firma_id: String(firmaId) };
@@ -1466,6 +1676,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     kullaniciBadge
                 ];
 
+                if (permissions.canViewSms) {
+                    // SMS hesabı olmayan firmada düzenleme penceresindeki SMS bölümüne yönlendirir
+                    const hesapEkle = permissions.canEdit && permissions.smsEkle
+                        ? `<span class="d-none">999</span><button type="button" class="btn btn-sm btn-outline-secondary text-nowrap" onclick="editFirma(${firma.firma_id})"><i class="bi bi-plus-circle"></i> SMS Hesabı Ekle</button>`
+                        : '<span class="d-none">999</span><span class="text-muted">-</span>';
+                    satir.splice(3, 0, firma.sms_hesap_id ? asamaHucre(firma) : hesapEkle);
+                }
+
                 if (permissions.canViewBelge) {
                     satir.push(belgeHucre);
                 }
@@ -1477,6 +1695,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             dataTable.draw();
         }
 
+        // Aktivasyon penceresi (sms-aktivasyon-modal.php) kaydettiğinde liste yenilenir
+        function asamaYenile() {
+            loadFirmaList();
+        }
+
         function resetForm() {
             document.getElementById('firmaForm').reset();
             document.getElementById('firma_id').value = '';
@@ -1484,8 +1707,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('firma_max_kullanici_sayisi').value = 0;
             document.getElementById('firma_durum').checked = true;
             $('#firma_ust_firma_id').val('').trigger('change.select2');
-            $('#firma_il_id').val('').trigger('change.select2');
+            $('#firma_il_id, #firma_tur_id, #sms_operator_id').val('').trigger('change.select2');
+            $('#smsBolumu').removeClass('d-none').prop('disabled', false);
             document.getElementById('firmaModalLabel').textContent = 'Yeni Firma Ekle';
+            panelAcilis++;
+            $('#panelBulAlani').addClass('d-none');
+            $('#panelBulSonuc').empty();
+            $('#btnPanelBul').prop('disabled', false).html(PANEL_BUL_METNI);
+            $('#firmaForm .panelden').remove();
             $('#iptalDilekcesiMevcut').addClass('d-none');
             iptalDilekcesiGoster();
         }
@@ -1495,6 +1724,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const goster = !!$('#firma_id').val() && !!$('#firma_pasif_tarihi').val();
             $('#iptalDilekcesiAlani').toggleClass('d-none', !goster);
             if (!goster) $('#iptal_dilekcesi').val('');
+        }
+
+        // Boş alanları operatör panelinden doldurur; Kaydet'e basılmadan kayıt yazılmaz
+        const PANEL_BUL_METNI = '<i class="bi bi-search"></i> Eksikleri Panelden Bul';
+        let panelAcilis = 0;   // pencere başka firmayla açılırsa geç gelen yanıt uygulanmaz
+
+        function panelBul() {
+            const acilis = panelAcilis;
+            const $btn = $('#btnPanelBul').prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span> Aranıyor...');
+            $.ajax({
+                url: '', method: 'POST', dataType: 'json',
+                data: { action: 'panel_bul', firma_id: document.getElementById('firma_id').value },
+                success: function(data) {
+                    if (acilis !== panelAcilis) return;
+                    if (!data.success) {
+                        $('#panelBulSonuc').html(`<span class="text-danger"><i class="bi bi-x-circle"></i> ${escapeHtml(data.message)}</span>`);
+                        return;
+                    }
+                    const p = data.data;
+                    let dolan = 0;
+                    Object.entries(p.alanlar).forEach(([alan, deger]) => {
+                        const $el = $('#' + alan);
+                        if (!deger || String($el.val() || '').trim() !== '') return;
+                        $el.val(deger).trigger('change');
+                        $(`label[for="${alan}"]`).append(' <span class="badge text-bg-success panelden">Panelden</span>');
+                        dolan++;
+                    });
+                    $('#panelBulSonuc').html(`<i class="bi bi-check-circle text-success"></i> <b>${escapeHtml(p.kullanici_adi)}</b> → ${escapeHtml(p.unvan || '-')}: `
+                        + (dolan ? `${dolan} alan dolduruldu, kontrol edip kaydedin.` : 'doldurulacak boş alan yok.')
+                        + (p.vkn_firma && !$('#firma_vkn_tc').val() ? `<div class="text-warning"><i class="bi bi-exclamation-triangle"></i> VKN/TC doldurulmadı, ${escapeHtml(p.vkn_firma)} firmasında kayıtlı.</div>` : ''));
+                },
+                error: function() {
+                    if (acilis === panelAcilis) showToast('Panelde arama sırasında hata oluştu', 'error');
+                },
+                complete: function() {
+                    if (acilis === panelAcilis) $btn.prop('disabled', false).html(PANEL_BUL_METNI);
+                }
+            });
         }
 
         function yeniFirma() {
@@ -1554,6 +1821,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         document.getElementById('firma_email').value = firma.firma_email || '';
                         document.getElementById('firma_kep_adresi').value = firma.firma_kep_adresi || '';
                         $('#firma_il_id').val(firma.firma_il_id || '').trigger('change.select2');
+                        $('#firma_tur_id').val(firma.firma_tur_id || '').trigger('change.select2');
+                        $('#smsBolumu').toggleClass('d-none', firma.sms_hesap_var).prop('disabled', firma.sms_hesap_var);
                         document.getElementById('firma_basvuru_formu_linki').value = firma.firma_basvuru_formu_linki || '';
                         document.getElementById('firma_yetkili_ad_soyad').value = firma.firma_yetkili_ad_soyad || '';
                         document.getElementById('firma_irtibat_kisisi').value = firma.firma_irtibat_kisisi || '';
@@ -1569,6 +1838,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         iptalDilekcesiGoster();
 
                         document.getElementById('firmaModalLabel').textContent = 'Firma Düzenle';
+                        $('#panelBulAlani').removeClass('d-none');
 
                         // Kendisi ve alt firmalari haric listeyi yukle
                         loadUstFirmalar(firma.firma_id, firma.firma_ust_firma_id || '', function() {

@@ -175,6 +175,7 @@ function gorevCalistir(string $gorevKodu, array $params, $db): array
         'webhook_gonder'     => 'gorevWebhookGonder',
         'api_temizle'        => 'gorevApiTemizle',
         'firma_pasif_tarihi' => 'gorevFirmaPasifTarihi',
+        'kvkk_whatsapp_bot'  => 'gorevKvkkWhatsappBot',
     ];
 
     if (!isset($eslesme[$gorevKodu])) {
@@ -493,6 +494,20 @@ function gorevFirmaPasifTarihi(array $params, $db): array
     echo "Pasife alınan firma: $adet\n";
 
     return ['durum' => 1, 'sonuc' => "$adet firma pasife alındı", 'cikti' => ob_get_clean()];
+}
+
+// ================================================================
+// GÖREV: kvkk_whatsapp_bot
+// "ÖRNEKFİRMA KVKK" grubunu okur, tetik kişinin mesajlarından talep açar,
+// onay grubundaki "onay N / iptal N" cevaplarını işler (admin/includes/WhatsappBot.php)
+// Parametreler: grup_jid, onay_grup_jid, tetik_jidler[], kullanici_id, birlestirme_dk, okuma_adet
+// ================================================================
+function gorevKvkkWhatsappBot(array $params, $db): array
+{
+    require_once __DIR__ . '/../includes/WhatsappBot.php';
+
+    $sonuc = (new WhatsappBot($db, $params))->calistir();
+    return ['durum' => 1, 'sonuc' => $sonuc['sonuc'], 'cikti' => $sonuc['cikti']];
 }
 
 // ================================================================

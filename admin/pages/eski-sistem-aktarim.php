@@ -70,6 +70,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $aktarim->onizle((int)($_POST['co_id'] ?? 0))]);
                 break;
 
+            case 'panel_bul':
+                if (!$pagePermissions['can_add']) {
+                    throw new Exception('Ekleme yetkiniz bulunmamaktadır.');
+                }
+                echo json_encode(['success' => true, 'data' => $aktarim->panelBilgi((int)($_POST['sms_id'] ?? 0))]);
+                break;
+
             case 'aktar_yapi':
                 if (!$pagePermissions['can_add']) {
                     throw new Exception('Ekleme yetkiniz bulunmamaktadır.');
@@ -286,7 +293,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     <div id="onizlemeIcerik" class="d-none">
                         <!-- Firmalar -->
-                        <h6 class="fw-bold"><i class="bi bi-buildings"></i> Firmalar</h6>
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <h6 class="fw-bold mb-0"><i class="bi bi-buildings"></i> Firmalar</h6>
+                            <button type="button" class="btn btn-sm btn-outline-primary" id="btnPanelBul" title="SMS kullanıcı adıyla operatör panelinde arar, yalnız boş alanları doldurur">
+                                <i class="bi bi-search"></i> Eksikleri Panelden Bul
+                            </button>
+                        </div>
+                        <div class="small mb-2 d-none" id="panelBulSonuc"></div>
                         <div class="table-responsive mb-3">
                             <table class="table table-sm table-bordered onizleme-tablo" id="tblFirmalar">
                                 <thead class="table-light">
@@ -470,6 +483,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#raporGovde').empty();
             $('#btnTasi').prop('disabled', true).removeClass('d-none');
             $('#kulTumu, #formTumu, #smsTumu, #basvuruTasi').prop('checked', true);
+            $('#btnPanelBul').prop('disabled', false);
+            $('#panelBulSonuc').addClass('d-none').empty();
             bootstrap.Modal.getOrCreateInstance('#onizlemeModal').show();
 
             $.post('', { action: 'onizle', co_id: coId }, r => {
@@ -626,6 +641,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </div>
                 <div class="row g-2 yt-yeni">
                     ${alanlar}
+                    <div class="col-md-6"><label class="form-label small mb-0">VKN / TC Kimlik No</label>
+                        <input type="text" class="form-control form-control-sm yt-vkn" maxlength="11" inputmode="numeric"></div>
                     <div class="col-md-6"><label class="form-label small mb-0">İl</label>
                         <select class="form-select form-select-sm yt-il"><option value="">Seçiniz</option>${ilSecenek}</select></div>
                     <div class="col-12"><small class="text-muted"><i class="bi bi-info-circle"></i> Yeni firma kartı bu değerlerle açılır. Kartta boş bırakılan alan metinde çevrilmez.</small></div>
@@ -667,10 +684,82 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 sonuc[$(tr).data('yt')] = {
                     cevir: $(tr).find('.yt-cevir').is(':checked') ? 1 : 0,
                     alanlar: alanlar,
-                    il_id: parseInt($(tr).find('.yt-il').val(), 10) || 0
+                    il_id: parseInt($(tr).find('.yt-il').val(), 10) || 0,
+                    vkn: $(tr).find('.yt-vkn').val().trim()
                 };
             });
             return sonuc;
+        }
+
+        /* ---------------- Eksikleri panelden bul ---------------- */
+
+        // SMS kullanıcı adıyla panelde arar; dolu alana dokunmaz, taşıma başlatılmadan kayıt yazılmaz
+        async function panelBul() {
+            const d = onizleme;
+            const hesaplar = d.sms.filter(s => s.kullanici_adi && s.operator_adi);
+            if (!hesaplar.length) {
+                showToast('Panelde aranacak SMS kullanıcı adı yok', 'warning');
+                return;
+            }
+            const $btn = $('#btnPanelBul'), eski = $btn.html(), satirlar = [];
+            $('#btnPanelBul, #btnTasi').prop('disabled', true);
+            for (let i = 0; i < hesaplar.length; i++) {
+                const s = hesaplar[i];
+                $btn.html(`<span class="spinner-border spinner-border-sm"></span> Aranıyor ${i + 1} / ${hesaplar.length}`);
+                let r;
+                try {
+                    r = await $.post('', { action: 'panel_bul', sms_id: s.sms_id }, null, 'json');
+                } catch (e) {
+                    r = { success: false, message: 'Sunucu hatası' };
+                }
+                if (onizleme !== d) break;   // pencere kapatılıp başka firma açıldı
+                satirlar.push(r.success ? panelUygula(s, r.data)
+                    : `<div class="text-danger"><i class="bi bi-x-circle"></i> <b>${esc(s.kullanici_adi)}</b>: ${esc(r.message)}</div>`);
+            }
+            $btn.html(eski);
+            if (onizleme !== d) return;
+            $('#btnPanelBul, #btnTasi').prop('disabled', false);
+            $('#panelBulSonuc').html(satirlar.join('')).removeClass('d-none');
+            epostaEsitle();
+        }
+
+        function panelUygula(s, p) {
+            const rozet = '<span class="badge text-bg-success panelden">Panelden</span>';
+            const dolan = [], notlar = [];
+            const doldur = ($el, deger, ad) => {
+                if (!$el.length || !deger || $el.val()) return;
+                $el.val(deger).trigger('change');
+                $el.closest('[class^=col]').find('label').first().append(' ' + rozet);
+                dolan.push(ad);
+            };
+
+            // Mevcut firmaya eşlenen satırda kart alanları gizlidir, doldurulmaz
+            const $yt = $(`#tblFirmalar tr.yt-satir[data-yt="${p.co_id}"] .yt-yeni:not(.d-none)`);
+            if ($yt.length) {
+                onizleme.firmalar.find(f => f.co_id === p.co_id).yer_tutucu.alanlar.forEach(a => doldur($yt.find(`.yt-alan[data-kod="${a.kod}"]`), p.alanlar[a.kod], a.etiket));
+                doldur($yt.find('.yt-il'), p.il_id, 'İl');
+                const ayniVkn = $('.yt-yeni:not(.d-none) .yt-vkn').not($yt.find('.yt-vkn')).filter((_, el) => p.vkn && el.value.trim() === p.vkn).length;
+                if (p.vkn_firma) {
+                    notlar.push(`VKN/TC doldurulmadı, ${p.vkn_firma} firmasında kayıtlı`);
+                } else if (ayniVkn) {
+                    notlar.push('VKN/TC doldurulmadı, bu penceredeki başka firmada kullanıldı');
+                } else {
+                    doldur($yt.find('.yt-vkn'), p.vkn, 'VKN/TC');
+                }
+            }
+
+            p.kullanicilar.forEach(k => {
+                const $tr = $(`#tblKullanicilar tr[data-id="${k.u_id}"]`);
+                if (!$tr.length || $tr.find('.sec-kul').is(':disabled') || $tr.data('panelTc') || (!k.tc && !k.telefon)) return;
+                $tr.data({ panelTc: k.tc, panelTelefon: k.telefon });
+                const bilgi = [k.tc ? 'TC ' + k.tc.substring(0, 3) + '******' + k.tc.slice(-2) : '', k.telefon ? 'Tel ' + k.telefon : ''].filter(Boolean).join(' · ');
+                $tr.children('td').eq(1).append(`<small class="d-block">${esc(bilgi)} ${rozet}</small>`);
+                dolan.push('Kullanıcı ' + bilgi.replace(/[\d*]+/g, '').replace(/\s+/g, ' ').trim());
+            });
+
+            return `<div><i class="bi bi-check-circle text-success"></i> <b>${esc(s.kullanici_adi)}</b> → ${esc(p.unvan || '-')}${p.yetkili_ad ? ' (yetkili: ' + esc(p.yetkili_ad) + ')' : ''}: `
+                + (dolan.length ? esc(dolan.join(', ')) + ' dolduruldu' : 'doldurulacak boş alan yok')
+                + (notlar.length ? `<span class="text-warning"> · ${esc(notlar.join(' · '))}</span>` : '') + '</div>';
         }
 
         /* ---------------- Taşıma ---------------- */
@@ -688,7 +777,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         function kilitle(durum) {
             aktarimSuruyor = durum;
-            $('#btnKapat, #modalKapatX').prop('disabled', durum);
+            $('#btnKapat, #modalKapatX, #btnPanelBul').prop('disabled', durum);
             if (durum) {
                 // Yalnız açık olanları kilitle; taşınmış satırlar zaten kapalı kalır
                 $('#onizlemeIcerik').find('input:not(:disabled), select:not(:disabled)').addClass('gecici-kilit').prop('disabled', true);
@@ -712,7 +801,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     id: $(tr).data('id'),
                     email: $(tr).find('.eposta').val().trim(),
                     otomatik: $(tr).find('.eposta').is('[data-otomatik]') && !$(tr).find('.eposta').data('elle') ? 1 : 0,
-                    departman_id: $(tr).find('.departman').val()
+                    departman_id: $(tr).find('.departman').val(),
+                    tc: $(tr).data('panelTc') || '',
+                    telefon: $(tr).data('panelTelefon') || ''
                 })).get();
 
             if (!firmalar.length && !kullanicilar.length && !formlar.length && !smsler.length) {
@@ -851,6 +942,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#tblKullanicilar').on('change', '.eposta[data-otomatik]', function () { $(this).data('elle', this.value.trim() !== ''); epostaEsitle(); });
             $('#smsTumu').on('change', function () { $('.sec-sms:not(:disabled)').prop('checked', this.checked); });
             $('#btnTasi').on('click', tasi);
+            $('#btnPanelBul').on('click', panelBul);
 
             // Aktarım sürerken modal kapatılamaz / sayfa terk edilirken uyarı
             $('#onizlemeModal').on('hide.bs.modal', e => { if (aktarimSuruyor) e.preventDefault(); });

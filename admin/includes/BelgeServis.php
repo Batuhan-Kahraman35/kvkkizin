@@ -53,6 +53,7 @@ class BelgeServis {
                 return "EXISTS (
                             SELECT 1 FROM dbo.tanim_BelgeTipleri btf
                             WHERE btf.belge_tipi_durum = 1 AND btf.belge_tipi_zorunlu = 1
+                              AND (btf.belge_tipi_firma_tur_id IS NULL OR btf.belge_tipi_firma_tur_id = f.firma_tur_id)
                               AND NOT EXISTS (
                                     SELECT 1 FROM dbo.Firma_Belgeleri fbf
                                     WHERE fbf.firma_id = f.firma_id
@@ -78,6 +79,7 @@ class BelgeServis {
                 return "NOT EXISTS (
                             SELECT 1 FROM dbo.tanim_BelgeTipleri btf
                             WHERE btf.belge_tipi_durum = 1 AND btf.belge_tipi_zorunlu = 1
+                              AND (btf.belge_tipi_firma_tur_id IS NULL OR btf.belge_tipi_firma_tur_id = f.firma_tur_id)
                               AND NOT EXISTS (
                                     SELECT 1 FROM dbo.Firma_Belgeleri fbf
                                     WHERE fbf.firma_id = f.firma_id
@@ -227,13 +229,16 @@ class BelgeServis {
             SELECT
                 bt.belge_tipi_id,
                 bt.belge_tipi_adi,
+                bt.belge_tipi_kod,
                 bt.belge_tipi_ikon,
                 (SELECT count(*) FROM dbo.Firma_Belgeleri fb
                     WHERE fb.firma_id = ? AND fb.belge_tipi_id = bt.belge_tipi_id AND fb.firma_belge_durum = 1) as belge_sayisi
             FROM dbo.tanim_BelgeTipleri bt
             WHERE bt.belge_tipi_durum = 1 AND bt.belge_tipi_zorunlu = 1
+              AND (bt.belge_tipi_firma_tur_id IS NULL
+                   OR bt.belge_tipi_firma_tur_id = (SELECT firma_tur_id FROM dbo.Firmalar WHERE firma_id = ?))
             ORDER BY bt.belge_tipi_sira_no, bt.belge_tipi_adi
-        ", [(int)$firmaId]);
+        ", [(int)$firmaId, (int)$firmaId]);
     }
 
     /**

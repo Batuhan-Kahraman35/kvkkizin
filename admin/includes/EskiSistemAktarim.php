@@ -14,6 +14,7 @@
 
 require_once __DIR__ . '/TelefonHelper.php';
 require_once __DIR__ . '/EvrakSetServis.php';
+require_once __DIR__ . '/SmsPanel.php';
 require_once __DIR__ . '/../../includes/FormYerTutucu.php';
 
 class EskiSistemAktarim
@@ -670,6 +671,67 @@ class EskiSistemAktarim
         return $alanlar;
     }
 
+    /** VKN/TC'nin kayıtlı olduğu firmanın adı (yoksa null); kolon benzersizdir */
+    private function vknFirmasi($vkn)
+    {
+        $r = $this->db->fetchOne("SELECT TOP 1 firma_adi FROM dbo.Firmalar WHERE firma_vkn_tc = ?", [$vkn]);
+        return $r ? trim($r['firma_adi']) : null;
+    }
+
+    /**
+     * Eski SMS hesabının kullanıcı adıyla operatör panelinden firma ve yetkili bilgisi. Kayıt yazmaz.
+     * Yetkilinin TC'si ve telefonu yalnız adı birebir aynı olan kullanıcıya önerilir.
+     */
+    public function panelBilgi($smsId)
+    {
+        $s = $this->my("SELECT sms_coid, sms_username, sms_panel FROM sms WHERE sms_id = ?", [(int)$smsId])[0] ?? null;
+        $kullaniciAdi = trim((string)($s['sms_username'] ?? ''));
+        $operator = $s ? ($this->smsPanelleri()[(int)$s['sms_panel']] ?? null) : null;
+        if ($kullaniciAdi === '' || empty($operator['operator_id'])) {
+            throw new Exception('SMS hesabının kullanıcı adı veya operatörü tanımlı değil.');
+        }
+        $panel = SmsPanel::getir($operator['operator_id']);
+        if (!$panel) {
+            throw new Exception($operator['operator_adi'] . ' için panel bağlantısı tanımlı değil.');
+        }
+        $sonuc = SmsPanel::firmaKarti($panel, $kullaniciAdi);
+        if (!$sonuc['success']) {
+            throw new Exception($operator['operator_adi'] . ': ' . $sonuc['message']);
+        }
+        $p = $sonuc['kart'];
+
+        $kullanicilar = [];
+        $yetkili = self::adNormal($p['yetkili_ad']);
+        if ($yetkili !== '') {
+            foreach ($this->my("SELECT u.u_id, u.u_name, u.u_phone FROM user_companies b INNER JOIN users u ON u.u_id = b.uco_uid
+                                WHERE b.uco_coid = ?", [(int)$s['sms_coid']]) as $u) {
+                if (self::adNormal($u['u_name']) === $yetkili) {
+                    $kullanicilar[] = [
+                        'u_id'    => (int)$u['u_id'],
+                        'tc'      => $p['yetkili_tc'],
+                        'telefon' => telefonNormalizeEtGuvenli($u['u_phone']) ? '' : $p['yetkili_telefon'],
+                    ];
+                }
+            }
+        }
+
+        return [
+            'co_id'        => (int)$s['sms_coid'],
+            'unvan'        => $p['unvan'],
+            'yetkili_ad'   => $p['yetkili_ad'],
+            'alanlar'      => [
+                FormYerTutucu::UNVAN  => $p['unvan'],
+                FormYerTutucu::ADRES  => $p['adres'],
+                'firma_telefon'       => $p['telefon'],
+                'firma_email'         => $p['email'],
+            ],
+            'il_id'        => $p['il_id'],
+            'vkn'          => $p['vkn'],
+            'vkn_firma'    => $p['vkn_firma'],
+            'kullanicilar' => $kullanicilar,
+        ];
+    }
+
     /** Eski firmaların tüm form onay metinleri: [co_id => [metin, ...]] */
     private function firmaMetinleri(array $coIdler)
     {
@@ -972,12 +1034,13 @@ class EskiSistemAktarim
 
     /**
      * @param int[]  $firmaIdler   Taşınacak eski firma id'leri
-     * @param array  $kullanicilar [['id'=>, 'email'=>, 'otomatik'=>0|1, 'departman_id'=>], ...]
+     * @param array  $kullanicilar [['id'=>, 'email'=>, 'otomatik'=>0|1, 'departman_id'=>, 'tc'=>, 'telefon'=>], ...]
+     *                             tc / telefon: panelden bulunduysa gelir, telefon yalnız eski kayıtta yoksa kullanılır
      *                             otomatik=1: adres eski sistemden gelmedi (üretildi / firma e-postası)
      * @param int[]  $formIdler    Taşınacak eski form id'leri
      * @param array  $firmaHedefler [eski co_id => yeni firma_id]; 0 / yok = yeni firma oluştur
      * @param int[]  $smsIdler     Taşınacak eski sms id'leri
-     * @param array  $yerTutucu    [eski co_id => ['cevir' => 0|1, 'alanlar' => [kod => değer], 'il_id' => int]]
+     * @param array  $yerTutucu    [eski co_id => ['cevir' => 0|1, 'alanlar' => [kod => değer], 'il_id' => int, 'vkn' => string]]
      *                             Yeni firmanın kartı bu değerlerle açılır; cevir=1 ise form metinlerindeki
      *                             firma bilgisi {{kod}} yer tutucusuna çevrilir. Gelmeyen firmada metinler
      *                             yalnız hedef kartla birebir aynı yazımlarda çevrilir.
@@ -997,7 +1060,8 @@ class EskiSistemAktarim
         foreach ($kullanicilar as $k) {
             $id = (int)($k['id'] ?? 0);
             if ($id > 0) {
-                $kulSecim[$id] = ['email' => trim((string)($k['email'] ?? '')), 'otomatik' => !empty($k['otomatik']), 'departman_id' => (int)($k['departman_id'] ?? 0)];
+                $kulSecim[$id] = ['email' => trim((string)($k['email'] ?? '')), 'otomatik' => !empty($k['otomatik']), 'departman_id' => (int)($k['departman_id'] ?? 0),
+                                 'tc' => trim((string)($k['tc'] ?? '')), 'telefon' => trim((string)($k['telefon'] ?? ''))];
             }
         }
 
@@ -1083,6 +1147,17 @@ class EskiSistemAktarim
                             throw new Exception(trim($f['co_name']) . ": {$a['etiket']} en fazla {$a['max']} karakter olabilir.");
                         }
                         $kart[$a['kolon']] = $deger !== '' ? $deger : null;
+                    }
+                    $vkn = trim((string)($yt['vkn'] ?? ''));
+                    if ($vkn !== '') {
+                        if (!preg_match('/^\d{10,11}$/', $vkn)) {
+                            throw new Exception(trim($f['co_name']) . ': VKN 10, TC Kimlik No 11 haneli ve sadece rakam olmalıdır.');
+                        }
+                        $vknFirma = $this->vknFirmasi($vkn);
+                        if ($vknFirma !== null) {
+                            throw new Exception(trim($f['co_name']) . ": Bu VKN/TC başka bir firmada kayıtlı ($vknFirma). Alanı boşaltın veya o firmaya eşleyin.");
+                        }
+                        $kart['firma_vkn_tc'] = $vkn;
                     }
                     $ilId = (int)($yt['il_id'] ?? 0);
                     if ($ilId > 0 && isset($ilAdlari[$ilId])) {
@@ -1244,13 +1319,20 @@ class EskiSistemAktarim
                     [$kAd, $kSoyad] = self::adSoyadAyir($u['u_name'] ?: $u['u_username']);
                     $silindi = $u['u_password'] === 'silindi';
 
+                    $tc = preg_match('/^[1-9]\d{10}$/', $secim['tc']) ? $secim['tc'] : null;
+                    if ($tc && $this->db->fetchOne("SELECT TOP 1 kullanici_id FROM dbo.Kullanicilar WHERE kullanici_tc_kimlik_no = ?", [$tc])) {
+                        $epostaMesaj .= '; TC başka kullanıcıda kayıtlı, yazılmadı';
+                        $tc = null;
+                    }
+
                     // Eski şifreler MD5; dönüştürülemez. Rastgele şifre + ilk girişte değiştirme zorunlu.
                     $hedefId = $this->msEkle('dbo.Kullanicilar', 'kullanici_id', [
                         'kullanici_email'              => $email,
                         'kullanici_sifre_hash'         => password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
                         'kullanici_ad'                 => $kAd,
                         'kullanici_soyad'              => $kSoyad,
-                        'kullanici_telefon'            => telefonNormalizeEtGuvenli($u['u_phone']),
+                        'kullanici_telefon'            => telefonNormalizeEtGuvenli($u['u_phone']) ?: telefonNormalizeEtGuvenli($secim['telefon']),
+                        'kullanici_tc_kimlik_no'       => $tc,
                         'kullanici_durum'              => $silindi ? 0 : 1,
                         'kullanici_olusturma_tarihi'   => $simdi,
                         'kullanici_son_giris_tarihi'   => self::tarih($u['u_lastLoginDate']),

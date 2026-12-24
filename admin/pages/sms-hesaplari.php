@@ -8,6 +8,12 @@
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/SmsApi.php';
+require_once __DIR__ . '/../includes/SmsPanel.php';
+require_once __DIR__ . '/../includes/SmsAktivasyon.php';
+require_once __DIR__ . '/../includes/SmsPanelGonderim.php';
+require_once __DIR__ . '/../includes/SmsPanelSozlesme.php';
+require_once __DIR__ . '/../includes/BelgeServis.php';
+require_once __DIR__ . '/../includes/WhatsappBot.php';
 require_once __DIR__ . '/../includes/TelefonHelper.php';
 requireAuth();
 
@@ -51,6 +57,13 @@ $siteTitle = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Port
 // Test SMS alıcısı için varsayılan: oturumdaki kullanıcının telefonu
 $kullaniciTelefon = $db->fetchOne("SELECT kullanici_telefon FROM kullanicilar WHERE kullanici_id = ?", [$user['kullanici_id']])['kullanici_telefon'] ?? '';
 
+// Bayi kredisinden yükleme yapılır: yalnız tüm firmaları gören yöneticiler
+$krediYukleyebilir = $firmaScopeIds === null && $permissions['can_edit'];
+
+// KVKK grubuna mesaj şirket WhatsApp hattından gider: aynı yöneticiler
+$grubaGonderebilir = $krediYukleyebilir;
+$paneleGonderebilir = $krediYukleyebilir;
+
 // AJAX işlemleri
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     header('Content-Type: application/json');
@@ -66,6 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $firmaId  = $_POST['firma_id'] ?? '';
                 $operator = $_POST['operator_id'] ?? '';
                 $status   = $_POST['status'] ?? '';
+                $asama    = $_POST['asama'] ?? '';
 
                 $whereConditions = [$scopeSql];
                 $params = $scopeParams;
@@ -87,6 +101,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($status !== '') {
                     $whereConditions[] = "h.Durum = ?";
                     $params[] = (int)$status;
+                }
+                if ($asama !== '') {
+                    [$asamaSql, $asamaParams] = SmsAktivasyon::filtreSql($asama);
+                    $whereConditions[] = $asamaSql;
+                    $params = array_merge($params, $asamaParams);
                 }
 
                 $whereClause = implode(" AND ", $whereConditions);
@@ -111,6 +130,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         h.sms_hesap_son_test_mesaj,
                         h.sms_hesap_aciklama,
                         h.Durum,
+                        " . SmsAktivasyon::KOLON_SQL . ",
                         f.firma_adi,
                         o.sms_operator_adi,
                         o.sms_operator_kod,
@@ -118,6 +138,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     FROM SmsHesaplari h
                     INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
                     INNER JOIN SmsOperatorleri o ON h.sms_hesap_operator_id = o.sms_operator_id
+                    LEFT JOIN dbo.tanim_SmsHesapAsamalari a ON h.sms_hesap_asama_id = a.sms_hesap_asama_id
                     WHERE $whereClause
                     ORDER BY f.firma_adi, h.sms_hesap_varsayilan DESC, h.sms_hesap_kullanici_adi
                 ", $params);
@@ -236,6 +257,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'Durum'                   => $durum,
                 ];
 
+                // Süreçte açılan hesabın şifresi sonradan girilir; şifresiz hesap aktif olamaz
+                if ($id > 0 && $durum && $sifre === '') {
+                    $kayitliSifre = $db->fetchOne("SELECT sms_hesap_sifre FROM SmsHesaplari WHERE sms_hesap_id = ?", [$id])['sms_hesap_sifre'] ?? '';
+                    if ($kayitliSifre === '') {
+                        echo json_encode(['success' => false, 'message' => 'Hesabın şifresi yok; şifre girmeden aktif edilemez!']);
+                        break;
+                    }
+                }
+
                 // Şifre yalnızca doldurulduysa güncellenir
                 if ($sifre !== '') {
                     $data['sms_hesap_sifre'] = $sifre;
@@ -279,6 +309,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                if ((string)$hesap['sms_hesap_sifre'] === '') {
+                    echo json_encode(['success' => false, 'message' => 'Hesabın şifresi girilmemiş!']);
+                    break;
+                }
+
                 $sonuc = SmsApi::kredi($hesap);
                 $mesaj = $sonuc['success']
                     ? ('Bağlantı başarılı' . ($sonuc['kredi'] !== null ? ' - Kredi: ' . $sonuc['kredi'] : ''))
@@ -287,9 +322,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 SmsApi::testKaydet($id, $sonuc['success'], $mesaj, $sonuc['kredi']);
 
                 // Test sonucuna göre hesap durumu: başarılı → aktif, hatalı → pasif (düzenleme yetkisi gerekir)
+                // Aktivasyon sürecindeki hesabın durumunu yalnız test SMS'i değiştirir
                 $durumMesaj = '';
                 $yeniDurum = $sonuc['success'] ? 1 : 0;
-                if ($permissions['can_edit'] && (int)$hesap['Durum'] !== $yeniDurum) {
+                $surecte = !in_array((int)$hesap['sms_hesap_asama_id'], [0, SmsAktivasyon::asamaId($db, SmsAktivasyon::TAMAMLANDI)], true);
+                if ($permissions['can_edit'] && !$surecte && (int)$hesap['Durum'] !== $yeniDurum) {
                     $durumData = [
                         'Durum'                => $yeniDurum,
                         'GuncellemeTarihi'     => date('Y-m-d H:i:s'),
@@ -319,8 +356,133 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
                 break;
 
+            case 'kredi_bilgi':
+            case 'kredi_hazirla':
+                if (!$krediYukleyebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Kredi yükleme yetkiniz yok!']);
+                    break;
+                }
+
+                $id = (int)($_POST['sms_hesap_id'] ?? 0);
+                $hesap = SmsApi::hesapGetir($id);
+                if (!$hesap) {
+                    echo json_encode(['success' => false, 'message' => 'Kayıt bulunamadı!']);
+                    break;
+                }
+
+                $panel = SmsPanel::getir($hesap['sms_hesap_operator_id']);
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => 'Bu operatör için panel bağlantısı tanımlı değil!']);
+                    break;
+                }
+
+                $bilgi = SmsPanel::hesapBilgi($panel, $hesap['sms_hesap_kullanici_adi']);
+                if (!$bilgi['success']) {
+                    echo json_encode($bilgi);
+                    break;
+                }
+
+                $panelHesap = $bilgi['hesap'];
+                $uuid = $panelHesap['uuid'];
+                unset($panelHesap['uuid']);
+
+                if ($action === 'kredi_bilgi') {
+                    echo json_encode(['success' => true, 'data' => $panelHesap]);
+                    break;
+                }
+
+                $miktar = filter_var($_POST['miktar'] ?? '', FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 999999999]]);
+                $tahsilat = $_POST['tahsilat'] ?? '';
+                $aciklama = trim($_POST['aciklama'] ?? '');
+                $hataMesaj = null;
+                if ($miktar === false) {
+                    $hataMesaj = 'Geçerli bir miktar girin!';
+                } elseif (!in_array($tahsilat, ['0', '1'], true)) {
+                    $hataMesaj = 'Tahsilat durumunu seçin!';
+                } elseif (mb_strlen($aciklama, 'UTF-8') > 250) {
+                    $hataMesaj = 'Açıklama en fazla 250 karakter olabilir!';
+                } elseif ($panelHesap['durum'] !== SmsPanel::HESAP_ONAYLI) {
+                    $hataMesaj = 'Hesap panelde onaylı değil (' . $panelHesap['durum_adi'] . '), kredi yüklenemez!';
+                } elseif ($panelHesap['bayi_kredi'] !== null && $panelHesap['bayi_kredi'] < $miktar) {
+                    $hataMesaj = 'Bayi kredisi yetersiz! Kalan: ' . number_format($panelHesap['bayi_kredi'], 0, ',', '.');
+                }
+                if ($hataMesaj !== null) {
+                    echo json_encode(['success' => false, 'message' => $hataMesaj]);
+                    break;
+                }
+
+                // Tek kullanımlık onay: çift tıklama veya sayfa yenileme ikinci yükleme yapmasın
+                $onayKodu = bin2hex(random_bytes(16));
+                $_SESSION['sms_kredi_onay'] = [
+                    'kod' => $onayKodu, 'zaman' => time(), 'hesap_id' => $id, 'uuid' => $uuid,
+                    'miktar' => $miktar, 'tahsilat' => $tahsilat === '1', 'aciklama' => $aciklama, 'once' => $panelHesap['kredi'],
+                ];
+
+                echo json_encode(['success' => true, 'data' => $panelHesap + [
+                    'miktar'    => $miktar,
+                    'tahsilat'  => $tahsilat === '1',
+                    'fiyat'     => SmsPanel::krediFiyat($panel, $uuid, $miktar),
+                    'onay_kodu' => $onayKodu,
+                ]]);
+                break;
+
+            case 'kredi_yukle':
+                if (!$krediYukleyebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Kredi yükleme yetkiniz yok!']);
+                    break;
+                }
+
+                $onay = $_SESSION['sms_kredi_onay'] ?? null;
+                unset($_SESSION['sms_kredi_onay']);
+                if (!$onay || !hash_equals($onay['kod'], (string)($_POST['onay_kodu'] ?? '')) || time() - $onay['zaman'] > 300) {
+                    echo json_encode(['success' => false, 'message' => 'Onay geçersiz veya süresi dolmuş, işlemi yeniden başlatın.']);
+                    break;
+                }
+
+                $hesap = SmsApi::hesapGetir($onay['hesap_id']);
+                $panel = $hesap ? SmsPanel::getir($hesap['sms_hesap_operator_id']) : null;
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => 'Kayıt bulunamadı!']);
+                    break;
+                }
+
+                ignore_user_abort(true);
+                $sonuc = SmsPanel::krediYukle($panel, $onay['uuid'], $onay['miktar'], $onay['tahsilat'], $onay['aciklama']);
+
+                // Panele ulaşılamadıysa işlem yapılmış olabilir; bakiye her durumda yeniden okunur
+                $bilgi = SmsPanel::hesapBilgi($panel, $hesap['sms_hesap_kullanici_adi']);
+                $sonra = $bilgi['success'] ? $bilgi['hesap']['kredi'] : null;
+                if ($sonra !== null) {
+                    $db->update('SmsHesaplari', [
+                        'sms_hesap_kredi'        => $sonra,
+                        'sms_hesap_kredi_tarihi' => date('Y-m-d H:i:s'),
+                    ], ['sms_hesap_id' => $onay['hesap_id']]);
+                }
+
+                $belirsiz = !$sonuc['success'] && ($sonuc['http_kod'] === 0 || $sonuc['http_kod'] >= 500);
+                $ozet = $onay['miktar'] . ' kredi, ' . ($onay['tahsilat'] ? 'tahsil edildi' : 'tahsil edilmedi')
+                    . ', bakiye ' . $onay['once'] . ' -> ' . ($sonra ?? 'okunamadı');
+                $logYazildi = Auth::kullaniciLogKaydet($db, 'sms_kredi_yukleme', $user['kullanici_id'], $_SESSION['user_email'] ?? null, mb_substr(
+                    $hesap['sms_hesap_kullanici_adi'] . ' (Hesap ID: ' . $onay['hesap_id'] . '): ' . $ozet . ' - '
+                    . ($sonuc['success'] ? 'başarılı' : ($belirsiz ? 'BELİRSİZ: ' : 'hata: ') . $sonuc['message'])
+                    . ($onay['aciklama'] !== '' ? ' - Açıklama: ' . $onay['aciklama'] : ''), 0, 500, 'UTF-8'));
+
+                if ($sonuc['success']) {
+                    $mesaj = $onay['miktar'] . ' kredi yüklendi. ' . ($sonra !== null ? 'Yeni bakiye: ' . number_format($sonra, 0, ',', '.') : 'Yeni bakiye okunamadı, panelden kontrol edin.');
+                } elseif ($belirsiz) {
+                    $mesaj = 'Panelden yanıt alınamadı, yükleme yapılmış olabilir. Önceki bakiye: ' . $onay['once']
+                        . ', şimdiki: ' . ($sonra ?? 'okunamadı') . '. Tekrar yüklemeden önce panelde kredi hareketlerini kontrol edin.';
+                } else {
+                    $mesaj = 'Kredi yüklenemedi: ' . $sonuc['message'];
+                }
+                if (!$logYazildi) {
+                    $mesaj .= ' Uyarı: İşlem log kaydına yazılamadı.';
+                }
+                echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj]);
+                break;
+
             case 'test_hesap_list':
-                // Test SMS modalındaki hesap seçimi: kapsamdaki aktif hesaplar
+                // Test SMS modalındaki hesap seçimi: kapsamdaki aktif hesaplar ve test aşamasındakiler
                 $hesaplar = $db->fetchAll("
                     SELECT h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_gonderici,
                            h.sms_hesap_kredi, CONVERT(VARCHAR(16), h.sms_hesap_kredi_tarihi, 120) as sms_hesap_kredi_tarihi,
@@ -328,9 +490,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     FROM SmsHesaplari h
                     INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
                     INNER JOIN SmsOperatorleri o ON h.sms_hesap_operator_id = o.sms_operator_id
-                    WHERE h.Durum = 1 AND $scopeSql
+                    WHERE (h.Durum = 1 OR h.sms_hesap_asama_id = ?) AND $scopeSql
                     ORDER BY f.firma_adi, h.sms_hesap_varsayilan DESC, h.sms_hesap_kullanici_adi
-                ", $scopeParams);
+                ", array_merge([SmsAktivasyon::asamaId($db, SmsAktivasyon::TEST_EDILECEK)], $scopeParams));
                 echo json_encode(['success' => true, 'data' => $hesaplar]);
                 break;
 
@@ -345,6 +507,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $hesap = SmsApi::hesapGetir($id);
                 if (!$hesap || !$firmaKapsamdaMi($hesap['sms_hesap_firma_id'])) {
                     echo json_encode(['success' => false, 'message' => 'Hesap bulunamadı!']);
+                    break;
+                }
+
+                if ((string)$hesap['sms_hesap_sifre'] === '') {
+                    echo json_encode(['success' => false, 'message' => 'Hesabın şifresi girilmemiş; önce düzenleyip şifreyi yazın.']);
                     break;
                 }
 
@@ -428,16 +595,265 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Hata durumunda başlığın operatördeki onay durumuna bakılır
                 $aciklama = $basarili < $toplam ? SmsApi::gondericiSorunu($hesap) : null;
 
+                // Aktivasyon süreci: süreçte olsun olmasın en az bir SMS giderse hesap Tamamlandı olur;
+                // test aşamasında hiç gitmezse evrak aşamasına döner. Operatöre ulaşılamadıysa (http_kod 0) aşama değişmez.
+                $testAsamasinda = (int)$hesap['sms_hesap_asama_id'] === SmsAktivasyon::asamaId($db, SmsAktivasyon::TEST_EDILECEK);
+                $evrakAsamasi   = SmsAktivasyon::asamaId($db, SmsAktivasyon::EVRAK_BEKLENIYOR);
+                $tamamlandi     = (int)$hesap['sms_hesap_asama_id'] === SmsAktivasyon::asamaId($db, SmsAktivasyon::TAMAMLANDI);
+                $reddedildi     = $basarili === 0 && !array_filter($sonuclar, fn($s) => empty($s['http_kod']));
+                $surec = null;
+                $evrakOner = false;
+                try {
+                    if (!$tamamlandi && $basarili > 0) {
+                        $belgeAdet = SmsAktivasyon::bitir($db, $hesap, $user['kullanici_id']);
+                        $surec = 'Aktivasyon tamamlandı, hesap aktif.' . ($belgeAdet ? " $belgeAdet belge onaylandı." : '');
+                    } elseif ($testAsamasinda && $reddedildi) {
+                        SmsAktivasyon::asamaYaz($db, $hesap, $evrakAsamasi, null, $user['kullanici_id']);
+                        $surec = 'SMS gitmediği için hesap "Evrak bekleniyor" aşamasına döndü.';
+                    } elseif ($reddedildi && ($tamamlandi || empty($hesap['sms_hesap_asama_id']))) {
+                        $evrakOner = true;
+                    }
+                } catch (Throwable $e) {
+                    $surec = 'Test sonucu alındı ama aşama güncellenemedi: ' . $e->getMessage();
+                }
+
                 echo json_encode([
                     'success'  => $basarili === $toplam,
                     'message'  => $basarili === $toplam
                         ? "Test SMS gönderildi ($toplam numara)"
                         : "$basarili / $toplam numaraya gönderildi",
                     'aciklama' => $aciklama,
+                    'surec'    => $surec,
+                    'evrak_oner' => $evrakOner,
                     'kredi'    => $krediBilgi,
                     'mesaj'    => $mesaj,
                     'sonuclar' => $sonuclar,
                 ]);
+                break;
+
+            case 'gruba_gonder':
+                if (!$grubaGonderebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Gruba mesaj gönderme yetkiniz yok!']);
+                    break;
+                }
+                $metin = trim(str_replace("\r\n", "\n", (string)($_POST['mesaj'] ?? '')));
+                if ($metin === '' || mb_strlen($metin, 'UTF-8') > 1000) {
+                    echo json_encode(['success' => false, 'message' => 'Mesaj boş olamaz, en fazla 1000 karakter olabilir!']);
+                    break;
+                }
+
+                $pdf = null;
+                $dosya = $_FILES['ek'] ?? null;
+                if ($dosya && $dosya['error'] !== UPLOAD_ERR_NO_FILE) {
+                    $pdf = $dosya['error'] === UPLOAD_ERR_OK ? (string)file_get_contents($dosya['tmp_name']) : '';
+                    if (strncmp($pdf, '%PDF', 4) !== 0) {
+                        echo json_encode(['success' => false, 'message' => 'Ek yüklenemedi: yalnız PDF, en fazla ' . ini_get('upload_max_filesize') . 'B olabilir!']);
+                        break;
+                    }
+                }
+
+                WhatsappBot::grubaGonder($db, (int)$user['kullanici_id'], $metin, $pdf, basename((string)($dosya['name'] ?? '')));
+                echo json_encode(['success' => true, 'message' => 'Mesaj gruba gönderildi']);
+                break;
+
+            case 'panel_form':
+            case 'panel_sozlesme_pdf':
+            case 'panel_sozlesme':
+            case 'panel_evrak':
+            case 'panel_onay':
+                if (!$paneleGonderebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Panele gönderme yetkiniz yok!']);
+                    break;
+                }
+
+                $id = (int)($_POST['sms_hesap_id'] ?? 0);
+                $hesap = $db->fetchOne("
+                    SELECT h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, h.sms_hesap_firma_id,
+                           f.*, i.il_adi, t.firma_tur_kod
+                    FROM SmsHesaplari h
+                    INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
+                    LEFT JOIN dbo.tanim_Iller i ON f.firma_il_id = i.il_id
+                    LEFT JOIN dbo.tanim_FirmaTurleri t ON f.firma_tur_id = t.firma_tur_id
+                    WHERE h.sms_hesap_id = ?
+                ", [$id]);
+                $panel = $hesap ? SmsPanel::getir($hesap['sms_hesap_operator_id']) : null;
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => $hesap ? 'Bu operatör için panel bağlantısı tanımlı değil!' : 'Hesap bulunamadı!']);
+                    break;
+                }
+
+                if ($action === 'panel_form') {
+                    $sonuc = SmsPanelGonderim::hazirla($db, $panel, $hesap['sms_hesap_kullanici_adi'], $hesap);
+                    // Dosya yolu tarayıcıya gönderilmez
+                    foreach ($sonuc['data']['evraklar'] ?? [] as $i => $e) {
+                        unset($sonuc['data']['evraklar'][$i]['firma_belge_dosya_yolu']);
+                    }
+                    echo json_encode($sonuc);
+                    break;
+                }
+
+                if ($action === 'panel_sozlesme_pdf') {
+                    $sonuc = SmsPanelSozlesme::pdf($panel, $hesap['sms_hesap_kullanici_adi']);
+                    if ($sonuc['success']) {
+                        $sonuc['icerik'] = base64_encode($sonuc['icerik']);
+                    }
+                    echo json_encode($sonuc);
+                    break;
+                }
+
+                // Yazmadan önce panelin güncel kaydı okunur; onaya gönderilmiş sözleşmeye dokunulmaz
+                $okunan = SmsPanel::sozlesmeOku($panel, $hesap['sms_hesap_kullanici_adi']);
+                if (!$okunan['success']) {
+                    echo json_encode(['success' => false, 'message' => $okunan['message']]);
+                    break;
+                }
+                $panelDurum = (int)($okunan['sozlesme']['status'] ?? 0);
+                if ($panelDurum >= SmsPanelGonderim::SOZLESME_ONAYDA) {
+                    echo json_encode(['success' => false, 'message' => 'Sözleşme panelde onaya gönderilmiş veya onaylanmış, değiştirilemez!']);
+                    break;
+                }
+
+                $panelLog = function ($ozet) use ($db, $user, $hesap, $id) {
+                    return Auth::kullaniciLogKaydet($db, 'sms_panel_gonderim', $user['kullanici_id'], $_SESSION['user_email'] ?? null,
+                        mb_substr($hesap['sms_hesap_kullanici_adi'] . " (Hesap ID: $id): $ozet", 0, 500, 'UTF-8'))
+                        ? '' : ' Uyarı: İşlem log kaydına yazılamadı.';
+                };
+                // Yanıt alınamayan istek panelde işlenmiş olabilir
+                $panelSonuc = function ($sonuc) {
+                    if ($sonuc['success']) {
+                        return 'başarılı';
+                    }
+                    return ($sonuc['http_kod'] === 0 || $sonuc['http_kod'] >= 500 ? 'yanıt alınamadı, işlenmiş olabilir, panelden kontrol edin: ' : 'panel reddetti: ') . $sonuc['message'];
+                };
+                $kadi = $hesap['sms_hesap_kullanici_adi'];
+                $uuid = $okunan['uuid'];
+
+                if ($action === 'panel_sozlesme') {
+                    $form = SmsPanelGonderim::dogrula($_POST, SmsPanel::ilceler($panel));
+                    if ($form['hata'] !== null) {
+                        echo json_encode(['success' => false, 'message' => $form['hata']]);
+                        break;
+                    }
+                    if (!in_array($okunan['sozlesme']['identityType'] ?? null, [null, '', 'TCKK'], true)) {
+                        echo json_encode(['success' => false, 'message' => 'Paneldeki kimlik tipi yeni T.C. kimlik kartı değil; bu hesabı panelden elle doldurun!']);
+                        break;
+                    }
+                    $kayit = SmsPanelGonderim::sozlesmeKaydi($okunan['sozlesme'], $form['alanlar']);
+                    $sonuc = SmsPanel::musteriOlarak($panel, $uuid, $kadi, function () use ($panel, $uuid, $kadi, $kayit) {
+                        $sonuc = SmsPanel::sozlesmeYaz($panel, $uuid, $kayit);
+                        // Panel kaydetmediğinde de başarılı dönebiliyor; kayıt yeniden okunup karşılaştırılır
+                        if ($sonuc['success']) {
+                            $yeni = SmsPanel::sozlesmeOku($panel, $kadi, $uuid)['sozlesme'] ?? [];
+                            if (($yeni['address'] ?? null) !== $kayit['address'] || ($yeni['statusChangeTime'] ?? null) !== $kayit['statusChangeTime']) {
+                                $sonuc = ['success' => false, 'http_kod' => 200, 'message' => 'istek kabul edildi ama kayıt panelde değişmedi'];
+                            }
+                        }
+                        return $sonuc;
+                    });
+                    $mesaj = 'Sözleşme bilgileri: ' . $panelSonuc($sonuc);
+                    echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj . $panelLog($mesaj)]);
+                    break;
+                }
+
+                if ($action === 'panel_onay') {
+                    if ($panelDurum !== SmsPanelGonderim::SOZLESME_DOLDURULDU) {
+                        echo json_encode(['success' => false, 'message' => 'Önce sözleşme bilgilerini gönderin!']);
+                        break;
+                    }
+                    if (!SmsPanelGonderim::sozlesmeVar(SmsPanelGonderim::evraklar($db, $hesap['sms_hesap_firma_id']))) {
+                        echo json_encode(['success' => false, 'message' => 'Firmanın evrakları arasında imzalı sözleşme yok, onaya gönderilemez!']);
+                        break;
+                    }
+                    // İmzalı sözleşme panelde de yüklü olmalı; onaydan sonra evrak eklenemez
+                    $sonuc = SmsPanel::musteriOlarak($panel, $uuid, $kadi, function () use ($panel, $uuid) {
+                        return in_array(SmsPanelGonderim::EVRAK_TIPLERI['SOZLESME'], SmsPanel::evrakTipleri($panel, $uuid), true)
+                            ? SmsPanel::onayaGonder($panel, $uuid)
+                            : ['success' => false, 'http_kod' => 200, 'message' => 'imzalı sözleşme panelde yüklü değil, önce Evrakları Yükle ile gönderin', 'gonderilmedi' => true];
+                    });
+                    if (!empty($sonuc['gonderilmedi'])) {
+                        echo json_encode(['success' => false, 'message' => 'Onaya gönderilmedi: ' . $sonuc['message']]);
+                        break;
+                    }
+                    $mesaj = 'Onaya gönderme: ' . $panelSonuc($sonuc);
+                    echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj . $panelLog($mesaj)]);
+                    break;
+                }
+
+                $secilen = array_map('intval', (array)($_POST['belge'] ?? []));
+                $belgeler = array_filter(SmsPanelGonderim::evraklar($db, $hesap['sms_hesap_firma_id']),
+                    fn($b) => in_array((int)$b['firma_belge_id'], $secilen, true));
+                if (!$belgeler) {
+                    echo json_encode(['success' => false, 'message' => 'Yüklenecek evrak seçin!']);
+                    break;
+                }
+                // Dosyaların tümü hazırlanmadan yükleme başlamaz
+                $dosyalar = SmsPanelGonderim::evrakDosyalari($belgeler);
+                $satirlar = [];
+                $sonuc = SmsPanel::musteriOlarak($panel, $uuid, $kadi, function () use ($panel, $uuid, $dosyalar, $panelSonuc, &$satirlar) {
+                    $hatali = 0;
+                    foreach ($dosyalar as $d) {
+                        $sonuc = SmsPanel::evrakYukle($panel, $uuid, $d['tip'], $d['icerik'], $d['mime'], $d['dosya_adi']);
+                        if ($sonuc['success'] && !in_array($d['tip'], SmsPanel::evrakTipleri($panel, $uuid), true)) {
+                            $sonuc = ['success' => false, 'http_kod' => 200, 'message' => 'istek kabul edildi ama evrak panelde görünmüyor'];
+                        }
+                        $satirlar[] = $d['ad'] . ': ' . $panelSonuc($sonuc);
+                        $hatali += $sonuc['success'] ? 0 : 1;
+                    }
+                    return ['success' => $hatali === 0];
+                });
+                $mesaj = $satirlar ? implode(' · ', $satirlar) : 'Evrak yüklenmedi: ' . $sonuc['message'];
+                echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj . $panelLog('Evrak - ' . $mesaj)]);
+                break;
+
+            case 'asama_detay':
+            case 'asama_kaydet':
+                if (!$permissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Düzenleme yetkiniz yok!']);
+                    break;
+                }
+
+                $id = (int)($_POST['sms_hesap_id'] ?? 0);
+                $hesap = $db->fetchOne("
+                    SELECT h.sms_hesap_id, h.sms_hesap_firma_id, h.sms_hesap_kullanici_adi, h.sms_hesap_asama_id,
+                           CONVERT(VARCHAR(10), h.sms_hesap_hatirlatma_tarihi, 23) as hatirlatma,
+                           CASE WHEN h.sms_hesap_sifre = '' THEN 0 ELSE 1 END as sifre_var,
+                           f.firma_adi, f.firma_email, f.firma_kep_adresi, f.firma_internet_sitesi, t.firma_tur_adi
+                    FROM SmsHesaplari h
+                    INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
+                    LEFT JOIN dbo.tanim_FirmaTurleri t ON f.firma_tur_id = t.firma_tur_id
+                    WHERE h.sms_hesap_id = ?
+                ", [$id]);
+                if (!$hesap || !$firmaKapsamdaMi($hesap['sms_hesap_firma_id'])) {
+                    echo json_encode(['success' => false, 'message' => 'Hesap bulunamadı!']);
+                    break;
+                }
+
+                if ($action === 'asama_detay') {
+                    $hesap['belgeler'] = BelgeServis::zorunluBelgeDurumu($db, $hesap['sms_hesap_firma_id']);
+                    echo json_encode(['success' => true, 'data' => $hesap]);
+                    break;
+                }
+
+                $asamaId = (int)($_POST['sms_hesap_asama_id'] ?? 0) ?: null;
+                if ($asamaId !== null && !in_array($asamaId, array_map('intval', array_column(SmsAktivasyon::asamalar($db), 'sms_hesap_asama_id')), true)) {
+                    echo json_encode(['success' => false, 'message' => 'Geçersiz aşama!']);
+                    break;
+                }
+                if ($asamaId !== (int)$hesap['sms_hesap_asama_id'] && $asamaId === SmsAktivasyon::asamaId($db, SmsAktivasyon::TAMAMLANDI)) {
+                    echo json_encode(['success' => false, 'message' => 'Tamamlandı elle seçilemez, test SMS\'i gidince kendiliğinden yazılır!']);
+                    break;
+                }
+                $hatirlatma = trim((string)($_POST['hatirlatma'] ?? '')) ?: null;
+                if ($hatirlatma !== null) {
+                    $dt = DateTime::createFromFormat('!Y-m-d', $hatirlatma);
+                    if (!$dt || $dt->format('Y-m-d') !== $hatirlatma) {
+                        echo json_encode(['success' => false, 'message' => 'Hatırlatma tarihi geçersiz!']);
+                        break;
+                    }
+                }
+
+                SmsAktivasyon::asamaYaz($db, $hesap, $asamaId, $hatirlatma, $user['kullanici_id']);
+                echo json_encode(['success' => true, 'message' => $asamaId === null ? 'Hesap süreçten çıkarıldı' : 'Aşama kaydedildi']);
                 break;
 
             case 'gonderici_getir':
@@ -466,13 +882,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $id = (int)($_POST['sms_hesap_id'] ?? 0);
-                $mevcut = $db->fetchOne("SELECT sms_hesap_firma_id, Durum FROM SmsHesaplari WHERE sms_hesap_id = ?", [$id]);
+                $mevcut = $db->fetchOne("SELECT sms_hesap_firma_id, sms_hesap_sifre, Durum FROM SmsHesaplari WHERE sms_hesap_id = ?", [$id]);
                 if (!$mevcut || !$firmaKapsamdaMi($mevcut['sms_hesap_firma_id'])) {
                     echo json_encode(['success' => false, 'message' => 'Hesap bulunamadı!']);
                     break;
                 }
 
                 $yeniDurum = $mevcut['Durum'] ? 0 : 1;
+                if ($yeniDurum && (string)$mevcut['sms_hesap_sifre'] === '') {
+                    echo json_encode(['success' => false, 'message' => 'Hesabın şifresi yok; şifre girmeden aktif edilemez!']);
+                    break;
+                }
                 $db->update('SmsHesaplari', [
                     'Durum' => $yeniDurum,
                     'GuncellemeTarihi' => date('Y-m-d H:i:s'),
@@ -517,6 +937,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
     exit;
 }
+
+$asamalar = SmsAktivasyon::asamalar($db);
+$asamaDuzenlenebilir = $permissions['can_edit'];
 ?>
 <!DOCTYPE html>
 <html lang="tr">
@@ -643,6 +1066,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             <option value="0">Pasif</option>
                                         </select>
                                     </div>
+                                    <div class="col-md-3">
+                                        <label class="form-label">Aktivasyon</label>
+                                        <select class="form-select select2-filter" name="asama" id="filter_asama" style="width: 100%;">
+                                            <option value="">Tümü</option>
+                                            <option value="surecte">Süreçte olanlar</option>
+                                            <option value="hatirlatma">Hatırlatması gelenler</option>
+                                            <?php foreach ($asamalar as $a): ?>
+                                            <option value="<?= (int)$a['sms_hesap_asama_id'] ?>"><?= htmlspecialchars($a['sms_hesap_asama_adi']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
                                     <div class="col-md-12">
                                         <button type="submit" class="btn btn-primary"><i class="bi bi-search"></i> Filtrele</button>
                                         <button type="button" class="btn btn-secondary" id="clearfilters"><i class="bi bi-x-circle"></i> Temizle</button>
@@ -680,6 +1114,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <th>Kredi</th>
                                         <th>Son Test</th>
                                         <th>Varsayılan</th>
+                                        <th>Aktivasyon</th>
                                         <th>Durum</th>
                                         <th>İşlemler</th>
                                     </tr>
@@ -852,6 +1287,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     </div>
 
+    <?php if ($krediYukleyebilir): ?>
+    <!-- Kredi Yükleme Modal -->
+    <div class="modal fade" id="krediModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-coin"></i> Kredi Yükle</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <form id="krediForm" autocomplete="off">
+                    <div class="modal-body">
+                        <div class="alert alert-secondary py-2" id="krediBilgi"></div>
+                        <div class="row g-3">
+                            <div class="col-md-5">
+                                <label for="kredi_miktar" class="form-label">Miktar <span class="text-danger">*</span></label>
+                                <input type="number" class="form-control" id="kredi_miktar" name="miktar" min="1" max="999999999" step="1" required>
+                            </div>
+                            <div class="col-md-7">
+                                <label for="kredi_tahsilat" class="form-label">Tahsilat <span class="text-danger">*</span></label>
+                                <select class="form-select" id="kredi_tahsilat" name="tahsilat" required style="width: 100%;">
+                                    <option value=""></option>
+                                    <option value="1">Tahsil edildi</option>
+                                    <option value="0">Tahsil edilmedi (borç yazılır)</option>
+                                </select>
+                            </div>
+                            <div class="col-md-12">
+                                <label for="kredi_aciklama" class="form-label">Açıklama</label>
+                                <input type="text" class="form-control" id="kredi_aciklama" name="aciklama" maxlength="250">
+                            </div>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> İptal</button>
+                        <button type="submit" class="btn btn-success" id="btnKrediDevam" disabled><i class="bi bi-arrow-right-circle"></i> Devam</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.7/dist/js/bootstrap.min.js" crossorigin="anonymous"></script>
@@ -861,6 +1337,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <script src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.all.min.js"></script>
     <script src="/Admin/assets/js/custom.js"></script>
+    <?php include __DIR__ . '/../includes/sms-aktivasyon-modal.php'; ?>
 
     <script>
         let hesapModal, dataTable;
@@ -870,7 +1347,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         const permissions = {
             canAdd: <?= $permissions['can_add'] ? 'true' : 'false' ?>,
             canEdit: <?= $permissions['can_edit'] ? 'true' : 'false' ?>,
-            canDelete: <?= $permissions['can_delete'] ? 'true' : 'false' ?>
+            canDelete: <?= $permissions['can_delete'] ? 'true' : 'false' ?>,
+            krediYukle: <?= $krediYukleyebilir ? 'true' : 'false' ?>
         };
 
         function escapeHtml(text) {
@@ -886,7 +1364,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             dataTable = $('#hesapTable').DataTable({
                 language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
                 order: [[0, 'asc']],
-                columnDefs: [{ orderable: false, targets: [8] }],
+                columnDefs: [{ orderable: false, targets: [9] }],
                 pageLength: 25,
                 lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, "Tümü"]]
             });
@@ -935,7 +1413,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     search: $('#filter_search').val(),
                     firma_id: $('#filter_firma').val(),
                     operator_id: $('#filter_operator').val(),
-                    status: $('#filter_status').val()
+                    status: $('#filter_status').val(),
+                    asama: $('#filter_asama').val()
                 };
                 Object.keys(currentfilters).forEach(k => { if (!currentfilters[k]) delete currentfilters[k]; });
                 loadHesapList();
@@ -944,7 +1423,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $('#clearfilters').on('click', function() {
                 $('#filterForm')[0].reset();
-                $('#filter_firma, #filter_operator, #filter_status').val('').trigger('change.select2');
+                $('#filter_firma, #filter_operator, #filter_status, #filter_asama').val('').trigger('change.select2');
                 currentfilters = {};
                 loadHesapList();
                 showToast('Filtreler temizlendi', 'info');
@@ -1053,8 +1532,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     : '<span class="text-muted">-</span>';
 
                 let islemler = `<button class="btn btn-sm btn-info" onclick="testEt(${h.sms_hesap_id})" title="Bağlantı Testi / Kredi Sorgula"><i class="bi bi-plug"></i></button>`;
-                if (permissions.canEdit && h.Durum) {
+                if (permissions.canEdit && (h.Durum || h.sms_hesap_asama_kod === 'TEST_EDILECEK')) {
                     islemler += ` <button class="btn btn-sm btn-success" onclick="testSmsAc(${h.sms_hesap_id})" title="Test SMS Gönder"><i class="bi bi-send"></i></button>`;
+                }
+                if (permissions.krediYukle) {
+                    islemler += ` <button class="btn btn-sm btn-primary" onclick="krediAc(${h.sms_hesap_id})" title="Kredi Yükle"><i class="bi bi-coin"></i></button>`;
                 }
                 if (permissions.canEdit) {
                     islemler += `
@@ -1073,6 +1555,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     kredi,
                     sonTest,
                     varsayilan,
+                    asamaHucre(h),
                     durumBadge,
                     islemler
                 ]);
@@ -1169,6 +1652,106 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 },
                 error: function() { showError('Bağlantı Hatası!', 'Sunucuya ulaşılamıyor.'); }
             });
+        }
+
+        // ---- Kredi yükleme ----
+        let krediModal, krediHesapId = null;
+
+        $(function() {
+            if (!permissions.krediYukle) return;
+            krediModal = new bootstrap.Modal(document.getElementById('krediModal'));
+            $('#kredi_tahsilat').select2({ theme: 'bootstrap-5', width: '100%', placeholder: 'Seçiniz...', dropdownParent: $('#krediModal') });
+            $('#krediForm').on('submit', function(e) {
+                e.preventDefault();
+                krediHazirla();
+            });
+        });
+
+        const sayiTr = s => s === null || s === undefined ? 'okunamadı' : Number(s).toLocaleString('tr-TR');
+        const tlTr = s => s === null || s === undefined ? 'okunamadı' : Number(s).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' TL';
+
+        function krediAc(id) {
+            krediHesapId = id;
+            document.getElementById('krediForm').reset();
+            $('#kredi_tahsilat').val('').trigger('change.select2');
+            $('#btnKrediDevam').prop('disabled', true);
+            $('#krediBilgi').attr('class', 'alert alert-secondary py-2').text('Panelden hesap bilgisi alınıyor...');
+            krediModal.show();
+
+            $.ajax({
+                url: '', method: 'POST', dataType: 'json',
+                data: { action: 'kredi_bilgi', sms_hesap_id: id },
+                success: function(data) {
+                    if (krediHesapId !== id) return;
+                    if (!data.success) {
+                        $('#krediBilgi').attr('class', 'alert alert-danger py-2').text(data.message);
+                        return;
+                    }
+                    const h = data.data;
+                    $('#krediBilgi').html(`<b>${escapeHtml(h.unvan)}</b> (<code>${escapeHtml(h.kullanici_adi)}</code>)<br>
+                        Durum: ${escapeHtml(h.durum_adi)} · Kredi: <b>${sayiTr(h.kredi)}</b> · Borç: ${tlTr(h.borc)}<br>
+                        Bayi kredisi: ${sayiTr(h.bayi_kredi)}`);
+                    $('#btnKrediDevam').prop('disabled', false);
+                },
+                error: function() {
+                    if (krediHesapId === id) $('#krediBilgi').attr('class', 'alert alert-danger py-2').text('Sunucuya ulaşılamıyor.');
+                }
+            });
+        }
+
+        function krediHazirla() {
+            const $btn = $('#btnKrediDevam').prop('disabled', true);
+            $.ajax({
+                url: '', method: 'POST', dataType: 'json',
+                data: $('#krediForm').serialize() + '&action=kredi_hazirla&sms_hesap_id=' + krediHesapId,
+                success: function(data) {
+                    if (!data.success) {
+                        showToast(data.message, 'error');
+                        return;
+                    }
+                    const h = data.data;
+                    krediModal.hide();
+                    confirmAction(
+                        `${sayiTr(h.miktar)} kredi yüklensin mi?`,
+                        `${h.unvan} (${h.kullanici_adi}) · Bakiye: ${sayiTr(h.kredi)} → ${sayiTr(Number(h.kredi) + Number(h.miktar))} · Ücret: ${tlTr(h.fiyat)} · ${h.tahsilat ? 'Tahsil edildi' : 'Tahsil edilmedi, borç yazılır'}`,
+                        () => krediYukle(h.onay_kodu)
+                    );
+                },
+                error: function() { showToast('Sunucu hatası oluştu', 'error'); },
+                complete: function() { $btn.prop('disabled', false); }
+            });
+        }
+
+        function krediYukle(onayKodu) {
+            showToast('Kredi yükleniyor...', 'info');
+            $.ajax({
+                url: '', method: 'POST', dataType: 'json',
+                data: { action: 'kredi_yukle', onay_kodu: onayKodu },
+                success: function(data) {
+                    if (data.success) {
+                        showSuccess('Kredi Yüklendi!', data.message);
+                    } else {
+                        showError('Kredi Yüklenemedi!', data.message);
+                    }
+                    loadHesapList();
+                    loadStats();
+                },
+                error: function() {
+                    showError('Bağlantı Hatası!', 'Sonuç alınamadı, yükleme yapılmış olabilir. Tekrar yüklemeden önce bakiyeyi kontrol edin.');
+                    loadHesapList();
+                }
+            });
+        }
+
+        // Aktivasyon penceresi (sms-aktivasyon-modal.php) kaydettiğinde liste yenilenir
+        function asamaYenile() {
+            loadHesapList();
+        }
+
+        // Test SMS'i gitmeyen, süreçte olmayan hesap tek tuşla evrak aşamasına alınır
+        function evrakaAl(id, btn) {
+            const a = asamalar.find(x => x.sms_hesap_asama_kod === 'EVRAK_BEKLENIYOR');
+            asamaKaydet({ action: 'asama_kaydet', sms_hesap_id: id, sms_hesap_asama_id: a.sms_hesap_asama_id }, () => $(btn).remove());
         }
 
         // ---- Test SMS ----
@@ -1292,6 +1875,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     const sinif = data.success ? 'success' : (kismi ? 'warning' : 'danger');
                     const ikon = data.success ? 'bi-check-circle-fill' : (kismi ? 'bi-exclamation-triangle-fill' : 'bi-x-circle-fill');
                     let detay = '';
+                    if (data.surec) detay += `<div class="mt-2 fw-semibold"><i class="bi bi-signpost-split"></i> ${escapeHtml(data.surec)}</div>`;
+                    if (data.evrak_oner) detay += `<div class="mt-2"><button type="button" class="btn btn-sm btn-warning" onclick="evrakaAl(${Number($('#test_hesap_id').val())}, this)"><i class="bi bi-arrow-return-left"></i> Evrak Adımına Al</button></div>`;
                     if (data.aciklama) detay += `<div class="mt-2 fw-semibold"><i class="bi bi-info-circle"></i> ${escapeHtml(data.aciklama)}</div>`;
                     if (data.kredi !== null && data.kredi !== undefined) {
                         detay += `<br><small>Gönderim öncesi kredi: ${Number(data.kredi).toLocaleString('tr-TR')}</small>`;
@@ -1312,6 +1897,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         `<div class="alert alert-${sinif} mb-0"><i class="bi ${ikon}"></i> ${escapeHtml(data.message)}${detay}</div>`
                     );
                     showToast(data.message, data.success ? 'success' : (kismi ? 'warning' : 'error'));
+                    if (data.surec) {
+                        loadHesapList();
+                        loadStats();
+                    }
                 },
                 error: function() { showToast('Sunucu hatası oluştu', 'error'); },
                 complete: function() {

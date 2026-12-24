@@ -7,6 +7,7 @@
 
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
+require_once __DIR__ . '/../includes/SmsPanel.php';
 requireAuth();
 
 $user = Auth::user();
@@ -288,6 +289,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                $db->delete('SmsOperatorPanelleri', ['sms_operator_panel_operator_id' => $id]);
                 $result = $db->delete('SmsOperatorleri', ['sms_operator_id' => $id]);
                 echo json_encode(['success' => true, 'message' => $result ? 'Operatör başarıyla silindi' : 'Silme hatası']);
                 break;
@@ -300,6 +302,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'hesap'  => $db->fetchOne("SELECT count(*) as count FROM SmsHesaplari WHERE Durum = 1")['count'] ?? 0,
                 ];
                 echo json_encode(['success' => true, 'data' => $stats]);
+                break;
+
+            case 'panel_getir':
+            case 'panel_kaydet':
+            case 'panel_baglan':
+            case 'panel_kod_iste':
+            case 'panel_kod_dogrula':
+                if (!$permissions['can_edit']) {
+                    echo json_encode(['success' => false, 'message' => 'Düzenleme yetkiniz yok!']);
+                    break;
+                }
+
+                $id = (int)($_POST['sms_operator_id'] ?? 0);
+                if (!$db->fetchOne("SELECT sms_operator_id FROM SmsOperatorleri WHERE sms_operator_id = ?", [$id])) {
+                    echo json_encode(['success' => false, 'message' => 'Operatör bulunamadı!']);
+                    break;
+                }
+
+                if ($action === 'panel_kaydet') {
+                    $adres = rtrim(trim($_POST['panel_adres'] ?? ''), '/');
+                    $kullaniciAdi = trim($_POST['panel_kullanici_adi'] ?? '');
+                    $dogrulamaTel = trim($_POST['panel_dogrulama_tel'] ?? '');
+
+                    if (!preg_match('#^https://[a-z0-9.-]+(:\d+)?$#i', $adres)) {
+                        echo json_encode(['success' => false, 'message' => 'Panel adresi https:// ile başlamalı ve yalnız alan adı içermelidir!']);
+                        break;
+                    }
+                    if ($kullaniciAdi === '') {
+                        echo json_encode(['success' => false, 'message' => 'Panel kullanıcı adı boş olamaz!']);
+                        break;
+                    }
+                    if (!preg_match('/^\d{4}$/', $dogrulamaTel)) {
+                        echo json_encode(['success' => false, 'message' => 'Doğrulama numarasının son 4 hanesini girin!']);
+                        break;
+                    }
+
+                    $result = SmsPanel::kaydet($id, $adres, $kullaniciAdi, (string)($_POST['panel_sifre'] ?? ''), $dogrulamaTel, $user['kullanici_id']);
+                    echo json_encode(['success' => $result, 'message' => $result ? 'Panel bilgileri kaydedildi' : 'Kayıt hatası']);
+                    break;
+                }
+
+                $panel = SmsPanel::getir($id);
+
+                // Şifre ve oturum tarayıcıya gönderilmez
+                if ($action === 'panel_getir') {
+                    $durum = $panel ? SmsPanel::durum($panel) : ['bagli' => false, 'message' => 'Panel tanımlı değil'];
+                    echo json_encode(['success' => true, 'data' => [
+                        'adres'         => $panel['sms_operator_panel_adres'] ?? '',
+                        'kullanici_adi' => $panel['sms_operator_panel_kullanici_adi'] ?? '',
+                        'dogrulama_tel' => $panel['sms_operator_panel_dogrulama_tel'] ?? '',
+                        'sifre_var'     => !empty($panel['sms_operator_panel_sifre']),
+                        'bagli'         => $durum['bagli'],
+                        'durum_mesaj'   => $durum['message'],
+                        'oturum_tarihi' => $panel['oturum_tarihi_metin'] ?? null,
+                    ]]);
+                    break;
+                }
+
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => 'Önce panel bilgilerini kaydedin!']);
+                    break;
+                }
+
+                if ($action === 'panel_baglan') {
+                    echo json_encode(SmsPanel::girisBaslat($panel));
+                } elseif ($action === 'panel_kod_iste') {
+                    echo json_encode(SmsPanel::kodIste($panel, (string)($_POST['numara_id'] ?? '')));
+                } else {
+                    $kod = trim($_POST['kod'] ?? '');
+                    echo json_encode(preg_match('/^\d{4,6}$/', $kod)
+                        ? SmsPanel::kodDogrula($panel, $kod)
+                        : ['success' => false, 'message' => 'SMS ile gelen kodu girin!']);
+                }
                 break;
 
             default:
@@ -644,6 +719,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     </div>
 
+    <!-- Panel Bağlantısı Modal -->
+    <div class="modal fade" id="panelModal" tabindex="-1" aria-labelledby="panelModalLabel" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="panelModalLabel">Panel Bağlantısı</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-secondary py-2" id="panelDurum"></div>
+                    <form id="panelForm" autocomplete="off">
+                        <div class="mb-3">
+                            <label for="panel_adres" class="form-label">Panel Adresi</label>
+                            <input type="text" class="form-control" id="panel_adres" name="panel_adres" required maxlength="255">
+                        </div>
+                        <div class="mb-3">
+                            <label for="panel_kullanici_adi" class="form-label">Kullanıcı Adı</label>
+                            <input type="text" class="form-control" id="panel_kullanici_adi" name="panel_kullanici_adi" required maxlength="100" autocomplete="off">
+                        </div>
+                        <div class="mb-3">
+                            <label for="panel_sifre" class="form-label">Şifre</label>
+                            <input type="password" class="form-control" id="panel_sifre" name="panel_sifre" maxlength="50" autocomplete="new-password">
+                        </div>
+                        <div class="mb-3">
+                            <label for="panel_dogrulama_tel" class="form-label">Doğrulama Numarası (son 4 hane)</label>
+                            <input type="text" class="form-control" id="panel_dogrulama_tel" name="panel_dogrulama_tel" required maxlength="4" inputmode="numeric">
+                        </div>
+                        <button type="submit" class="btn btn-primary"><i class="bi bi-save"></i> Kaydet</button>
+                        <button type="button" class="btn btn-success" id="btnPanelBaglan"><i class="bi bi-plug"></i> Bağlan</button>
+                    </form>
+                    <div class="mt-3 d-none" id="panelNumaraAlani">
+                        <label for="panel_numara" class="form-label">Kodun gönderileceği numara</label>
+                        <select class="form-select" id="panel_numara" style="width: 100%;"></select>
+                        <button type="button" class="btn btn-success mt-2" id="btnPanelKodIste"><i class="bi bi-send"></i> Kod Gönder</button>
+                    </div>
+                    <form class="mt-3 d-none" id="panelKodForm" autocomplete="off">
+                        <label for="panel_kod" class="form-label">SMS Kodu</label>
+                        <div class="input-group">
+                            <input type="text" class="form-control" id="panel_kod" required maxlength="6" inputmode="numeric" autocomplete="one-time-code">
+                            <button type="submit" class="btn btn-success"><i class="bi bi-check-lg"></i> Doğrula</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.7/dist/js/bootstrap.min.js" crossorigin="anonymous"></script>
@@ -655,7 +777,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <script src="/Admin/assets/js/custom.js"></script>
 
     <script>
-        let operatorModal, ucNoktaModal, dataTable;
+        let operatorModal, ucNoktaModal, panelModal, dataTable;
+        let panelOperatorId = null;
         let currentfilters = {};
         let operatorListesi = [];
 
@@ -685,6 +808,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $(document).ready(function() {
             operatorModal = new bootstrap.Modal(document.getElementById('operatorModal'));
             ucNoktaModal = new bootstrap.Modal(document.getElementById('ucNoktaModal'));
+            panelModal = new bootstrap.Modal(document.getElementById('panelModal'));
+
+            $('#panel_numara').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#panelModal') });
+            $('#panelForm').on('submit', function(e) {
+                e.preventDefault();
+                panelIstek('panel_kaydet', $(this).serializeArray(), panelYukle);
+            });
+            $('#btnPanelBaglan').on('click', () => panelIstek('panel_baglan', [], panelAsama));
+            $('#btnPanelKodIste').on('click', () => panelIstek('panel_kod_iste', [{ name: 'numara_id', value: $('#panel_numara').val() }], panelAsama));
+            $('#panelKodForm').on('submit', function(e) {
+                e.preventDefault();
+                panelIstek('panel_kod_dogrula', [{ name: 'kod', value: $('#panel_kod').val().trim() }], panelAsama);
+            });
 
             dataTable = $('#operatorTable').DataTable({
                 language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
@@ -815,6 +951,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 let islemler = '';
                 if (permissions.canEdit) {
                     islemler += `
+                        <button class="btn btn-sm btn-info" onclick="openPanel(${o.sms_operator_id})" title="Panel Bağlantısı"><i class="bi bi-plug"></i></button>
                         <button class="btn btn-sm btn-warning" onclick="editOperator(${o.sms_operator_id})" title="Düzenle"><i class="bi bi-pencil"></i></button>
                         <button class="btn btn-sm btn-secondary" onclick="toggleStatus(${o.sms_operator_id})" title="${o.Durum ? 'Pasife Al' : 'Aktif Et'}"><i class="bi ${o.Durum ? 'bi-toggle-on' : 'bi-toggle-off'}"></i></button>`;
                 }
@@ -860,6 +997,70 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#ucNoktaModalLabel').text(op.sms_operator_adi + ' - Uç Noktalar');
             $('#ucNoktaListe').html(satirlar);
             ucNoktaModal.show();
+        }
+
+        function openPanel(id) {
+            const op = operatorListesi.find(o => o.sms_operator_id == id);
+            if (!op) return;
+
+            panelOperatorId = id;
+            document.getElementById('panelForm').reset();
+            $('#panelNumaraAlani, #panelKodForm').addClass('d-none');
+            $('#panelModalLabel').text(op.sms_operator_adi + ' - Panel Bağlantısı');
+            $('#panelDurum').attr('class', 'alert alert-secondary py-2').text('Bağlantı kontrol ediliyor...');
+            panelModal.show();
+            panelYukle();
+        }
+
+        function panelYukle() {
+            panelIstek('panel_getir', [], function(response) {
+                const p = response.data;
+                $('#panel_adres').val(p.adres);
+                $('#panel_kullanici_adi').val(p.kullanici_adi);
+                $('#panel_dogrulama_tel').val(p.dogrulama_tel);
+                $('#panel_sifre').val('').attr('placeholder', p.sifre_var ? 'Kayıtlı (değiştirmek için yazın)' : '');
+                $('#panelDurum')
+                    .attr('class', 'alert py-2 ' + (p.bagli ? 'alert-success' : 'alert-warning'))
+                    .text(p.durum_mesaj + (p.oturum_tarihi ? ' (oturum açılışı: ' + trTarih(p.oturum_tarihi) + ')' : ''));
+            });
+        }
+
+        function trTarih(t) {
+            const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})/.exec(t);
+            return m ? `${m[3]}.${m[2]}.${m[1]} ${m[4]}` : t;
+        }
+
+        function panelAsama(response) {
+            $('#panelNumaraAlani').toggleClass('d-none', response.asama !== 'numara');
+            $('#panelKodForm').toggleClass('d-none', response.asama !== 'kod');
+
+            if (response.asama === 'numara') {
+                $('#panel_numara').empty();
+                response.numaralar.forEach(n => $('#panel_numara').append(new Option(n.gsm, n.id)));
+                $('#panel_numara').trigger('change');
+            } else if (response.asama === 'kod') {
+                $('#panel_kod').val('').trigger('focus');
+            } else {
+                panelYukle();
+            }
+        }
+
+        function panelIstek(action, alanlar, basarili) {
+            const istekOperatorId = panelOperatorId;
+            const $butonlar = $('#panelModal .modal-body button').prop('disabled', true);
+
+            $.ajax({
+                url: '', method: 'POST', dataType: 'json',
+                data: [{ name: 'action', value: action }, { name: 'sms_operator_id', value: istekOperatorId }, ...alanlar],
+                success: function(data) {
+                    // Bu arada başka operatörün penceresi açıldıysa yanıtı yok say
+                    if (istekOperatorId !== panelOperatorId) return;
+                    if (data.message) showToast(data.message, data.success ? 'success' : 'error');
+                    if (data.success) basarili(data);
+                },
+                error: function() { showToast('Sunucu hatası oluştu', 'error'); },
+                complete: function() { $butonlar.prop('disabled', false); }
+            });
         }
 
         function resetForm() {
