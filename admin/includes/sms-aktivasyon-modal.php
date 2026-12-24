@@ -230,6 +230,10 @@
             $.post(ASAMA_ADRES, { action: 'panel_sozlesme_pdf', sms_hesap_id: hesap.sms_hesap_id }, function(response) {
                 // Beklerken pencere kapanmış veya başka hesap açılmış olabilir
                 if (asamaHesap !== hesap || !$('#asamaModal').hasClass('show')) return;
+                if (response.oturum_kapali) {
+                    panelOturumAc(hesap.sms_hesap_id, () => { if (asamaHesap === hesap) sozlesmeGetir(bitince); });
+                    return;
+                }
                 if (!response.success) {
                     Swal.fire({ icon: 'error', text: response.message || 'Sözleşme alınamadı', confirmButtonText: 'Tamam' });
                     return;
@@ -313,6 +317,70 @@
         }
 
         <?php if ($asamaDuzenlenebilir && $paneleGonderebilir): ?>
+        // ---- Panel oturumu kapalıysa sayfadan ayrılmadan bağlanma (kredi ve firma pencereleri de kullanır) ----
+        let panelOturumMesgul = false, panelOturumSon = 0;
+
+        function panelOturumIstek(action, hesapId, alanlar = {}) {
+            return new Promise(bitti => $.post(ASAMA_ADRES, { action, sms_hesap_id: hesapId, ...alanlar }, bitti, 'json')
+                .fail(() => bitti({ success: false, message: 'Sunucu hatası oluştu' })));
+        }
+
+        // Tek giriş denenir; bağlanınca ve pencere hâlâ açıksa devam() çalışır
+        async function panelOturumAc(hesapId, devam) {
+            if (panelOturumMesgul) return;
+            // Yeni açılan oturum hemen kapandıysa tekrar kod istenmez
+            if (Date.now() - panelOturumSon < 30000) {
+                showToast('Panel oturumu açıldı ama panel kabul etmedi, biraz sonra tekrar deneyin', 'error');
+                return;
+            }
+            panelOturumMesgul = true;
+            try {
+                const pencere = document.querySelector('.modal.show');
+                // Bootstrap penceresi dışındaki kutuya yazı yazılamaz, kod kutusu pencerenin içinde açılır
+                const kutu = secenek => Swal.fire({
+                    target: pencere && pencere.classList.contains('show') ? pencere : document.body,
+                    title: 'Panele Bağlan', showCancelButton: true, cancelButtonText: 'İptal', allowOutsideClick: false,
+                    showLoaderOnConfirm: true, ...secenek
+                });
+                const dene = async (action, alanlar) => {
+                    const yanit = await panelOturumIstek(action, hesapId, alanlar);
+                    if (yanit.success) return yanit;
+                    Swal.showValidationMessage(escapeHtml(yanit.message || 'İşlem yapılamadı'));
+                    return false;
+                };
+
+                showToast('Panel oturumu kapalı, bağlanılıyor', 'info');
+                let yanit = await panelOturumIstek('panel_oturum_baglan', hesapId);
+                if (!yanit.success) {
+                    kutu({ icon: 'error', text: yanit.message, showCancelButton: false, confirmButtonText: 'Tamam' });
+                    return;
+                }
+                if (yanit.asama === 'numara') {
+                    const secim = await kutu({
+                        html: `<label for="panelOturumNumara" class="form-label">${escapeHtml(yanit.message)}</label><select id="panelOturumNumara" class="form-select">` +
+                            yanit.numaralar.map(n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.gsm)}</option>`).join('') + '</select>',
+                        confirmButtonText: 'Kod Gönder',
+                        didOpen: () => $('#panelOturumNumara').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $(Swal.getPopup()) }),
+                        preConfirm: () => dene('panel_oturum_kod_iste', { numara_id: $('#panelOturumNumara').val() })
+                    });
+                    if (!secim.isConfirmed) return;
+                    yanit = secim.value;
+                }
+                if (yanit.asama === 'kod') {
+                    const giris = await kutu({
+                        text: yanit.message, input: 'text', inputPlaceholder: 'SMS kodu', confirmButtonText: 'Doğrula',
+                        inputAttributes: { maxlength: 6, inputmode: 'numeric', autocomplete: 'one-time-code' },
+                        preConfirm: kod => dene('panel_oturum_kod_dogrula', { kod: kod.trim() })
+                    });
+                    if (!giris.isConfirmed) return;
+                }
+                panelOturumSon = Date.now();
+                if (!pencere || pencere.classList.contains('show')) devam();
+            } finally {
+                panelOturumMesgul = false;
+            }
+        }
+
         // ---- Panele Gönder: sözleşme bilgileri, evraklar ve onaya gönderme ----
         let panelModal, panelVeri = null;
 
@@ -347,6 +415,10 @@
             const id = asamaHesap.sms_hesap_id;
             const $btn = $('#btnPaneleGonder').prop('disabled', true);
             $.post(ASAMA_ADRES, { action: 'panel_form', sms_hesap_id: id }, function(response) {
+                if (response.oturum_kapali) {
+                    panelOturumAc(id, () => { if (asamaHesap.sms_hesap_id === id) panelAc(); });
+                    return;
+                }
                 if (!response.success) {
                     showToast(escapeHtml(response.message || 'Panel bilgileri okunamadı'), 'error');
                     return;
@@ -483,6 +555,11 @@
                 $.ajax({
                     url: ASAMA_ADRES, method: 'POST', dataType: 'json', data: veri,
                     success: data => {
+                        if (data.oturum_kapali) {
+                            // Panele bir şey yazılmadı; yazma işlemi kendiliğinden tekrarlanmaz
+                            panelOturumAc(panelVeri.hesapId, () => showToast('Panele bağlanıldı, göndermek için düğmeye yeniden basın', 'success'));
+                            return;
+                        }
                         Swal.fire({ icon: data.success ? 'success' : 'error', text: data.message, confirmButtonText: 'Tamam' });
                         if (data.success && bitince) bitince();
                     },

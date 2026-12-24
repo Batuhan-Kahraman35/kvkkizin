@@ -659,6 +659,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'message' => 'Mesaj gruba gönderildi']);
                 break;
 
+            case 'panel_oturum_baglan':
+            case 'panel_oturum_kod_iste':
+            case 'panel_oturum_kod_dogrula':
+                if (!$paneleGonderebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Panele bağlanma yetkiniz yok!']);
+                    break;
+                }
+
+                $hesap = $db->fetchOne("SELECT sms_hesap_operator_id FROM SmsHesaplari WHERE sms_hesap_id = ?", [(int)($_POST['sms_hesap_id'] ?? 0)]);
+                $panel = $hesap ? SmsPanel::getir($hesap['sms_hesap_operator_id']) : null;
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => $hesap ? 'Bu operatör için panel bağlantısı tanımlı değil!' : 'Hesap bulunamadı!']);
+                    break;
+                }
+
+                if ($action === 'panel_oturum_baglan') {
+                    // Bu arada başka kullanıcı bağlanmış olabilir, gereksiz kod istenmez
+                    echo json_encode(SmsPanel::durum($panel)['bagli']
+                        ? ['success' => true, 'asama' => 'bagli', 'message' => 'Panele bağlanıldı']
+                        : SmsPanel::girisBaslat($panel));
+                } elseif ($action === 'panel_oturum_kod_iste') {
+                    echo json_encode(SmsPanel::kodIste($panel, (string)($_POST['numara_id'] ?? '')));
+                } else {
+                    $kod = trim($_POST['kod'] ?? '');
+                    echo json_encode(preg_match('/^\d{4,6}$/', $kod)
+                        ? SmsPanel::kodDogrula($panel, $kod)
+                        : ['success' => false, 'message' => 'SMS ile gelen kodu girin!']);
+                }
+                break;
+
             case 'panel_form':
             case 'panel_sozlesme_pdf':
             case 'panel_sozlesme':
@@ -707,7 +737,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Yazmadan önce panelin güncel kaydı okunur; onaya gönderilmiş sözleşmeye dokunulmaz
                 $okunan = SmsPanel::sozlesmeOku($panel, $hesap['sms_hesap_kullanici_adi']);
                 if (!$okunan['success']) {
-                    echo json_encode(['success' => false, 'message' => $okunan['message']]);
+                    echo json_encode(['success' => false, 'message' => $okunan['message'], 'oturum_kapali' => !empty($okunan['oturum_kapali'])]);
                     break;
                 }
                 $panelDurum = (int)($okunan['sozlesme']['status'] ?? 0);
@@ -1693,6 +1723,7 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
                     if (krediHesapId !== id) return;
                     if (!data.success) {
                         $('#krediBilgi').attr('class', 'alert alert-danger py-2').text(data.message);
+                        if (data.oturum_kapali) panelOturumAc(id, () => { if (krediHesapId === id) krediAc(id); });
                         return;
                     }
                     const h = data.data;
@@ -1713,6 +1744,11 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
                 url: '', method: 'POST', dataType: 'json',
                 data: $('#krediForm').serialize() + '&action=kredi_hazirla&sms_hesap_id=' + krediHesapId,
                 success: function(data) {
+                    if (data.oturum_kapali) {
+                        const id = krediHesapId;
+                        panelOturumAc(id, () => { if (krediHesapId === id) krediHazirla(); });
+                        return;
+                    }
                     if (!data.success) {
                         showToast(data.message, 'error');
                         return;

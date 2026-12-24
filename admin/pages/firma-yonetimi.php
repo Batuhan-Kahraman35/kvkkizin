@@ -263,7 +263,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $smsHesap = $db->fetchOne("
-                    SELECT TOP 1 h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
+                    SELECT TOP 1 h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
                     FROM SmsHesaplari h
                     INNER JOIN SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
                     WHERE h.sms_hesap_firma_id = ? AND h.sms_hesap_kullanici_adi <> ''
@@ -281,7 +281,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $sonuc = SmsPanel::firmaKarti($panel, $smsHesap['sms_hesap_kullanici_adi'], $firmaid);
                 if (!$sonuc['success']) {
-                    echo json_encode(['success' => false, 'message' => $smsHesap['sms_operator_adi'] . ': ' . $sonuc['message']]);
+                    echo json_encode(['success' => false, 'message' => $smsHesap['sms_operator_adi'] . ': ' . $sonuc['message'],
+                        'oturum_kapali' => $paneleGonderebilir && !empty($sonuc['oturum_kapali']), 'sms_hesap_id' => (int)$smsHesap['sms_hesap_id']]);
                     break;
                 }
                 $k = $sonuc['kart'];
@@ -1744,6 +1745,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if (acilis !== panelAcilis) return;
                     if (!data.success) {
                         $('#panelBulSonuc').html(`<span class="text-danger"><i class="bi bi-x-circle"></i> ${escapeHtml(data.message)}</span>`);
+                        if (data.oturum_kapali) panelOturumAc(data.sms_hesap_id, () => { if (acilis === panelAcilis) panelBul(); });
                         return;
                     }
                     const p = data.data;

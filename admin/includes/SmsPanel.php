@@ -234,7 +234,7 @@ class SmsPanel {
         $oturum = self::oturumOku($panel);
         if (!$oturum || ($oturum['asama'] ?? '') !== 'bagli') {
             self::kilitle(LOCK_UN);
-            return self::hata('Panel oturumu açık değil.') + ['http_kod' => 0, 'data' => null];
+            return self::hata('Panel oturumu açık değil.') + ['http_kod' => 0, 'data' => null, 'oturum_kapali' => true];
         }
         $sonuc = self::istek($panel, $oturum, $metot, $yol, $veri);
         self::kilitle(LOCK_UN);
@@ -260,7 +260,7 @@ class SmsPanel {
         $oturum = self::oturumOku($panel);
         if (!$oturum || ($oturum['asama'] ?? '') !== 'bagli') {
             self::kilitle(LOCK_UN);
-            return self::hata('Panel oturumu açık değil.') + ['http_kod' => 401];
+            return self::hata('Panel oturumu açık değil.') + ['http_kod' => 401, 'oturum_kapali' => true];
         }
         // İşlem yarıda kesilirse kayıtlı oturum müşteri hesabında kalmış olabilir; dönülene dek geçersiz yazılır
         self::oturumYaz($panel, ['asama' => 'musteri'] + $oturum);
@@ -329,9 +329,11 @@ class SmsPanel {
             'keyword' => mb_substr($kullaniciAdi, 0, 20, 'UTF-8'), 'status' => '', 'pageIndex' => 0, 'pageSize' => 50,
         ]);
         if (!$liste['success']) {
-            return self::hata($liste['http_kod'] === 401
-                ? 'Panel oturumu sona ermiş. SMS Operatör Yönetimi sayfasından yeniden bağlanın.'
-                : 'Panelde arama yapılamadı: ' . $liste['message']);
+            // oturum_kapali: çağıran sayfa kod penceresini açıp yeniden bağlanabilir
+            if ($liste['http_kod'] === 401 || !empty($liste['oturum_kapali'])) {
+                return self::hata('Panel oturumu sona ermiş. SMS Operatör Yönetimi sayfasından yeniden bağlanın.') + ['oturum_kapali' => true];
+            }
+            return self::hata('Panelde arama yapılamadı: ' . $liste['message']);
         }
 
         $kayit = null;
