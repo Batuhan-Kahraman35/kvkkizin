@@ -209,6 +209,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                $eposta = trim($_POST['sms_operator_eposta'] ?? '');
+                if ($eposta !== '' && (strlen($eposta) > 255 || !filter_var($eposta, FILTER_VALIDATE_EMAIL))) {
+                    echo json_encode(['success' => false, 'message' => 'Geçerli bir e-posta adresi girin!']);
+                    break;
+                }
+
                 $data = [
                     'sms_operator_adi'               => $adi,
                     'sms_operator_kod'               => $kod,
@@ -225,6 +231,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'sms_operator_webhook_destek'    => isset($_POST['sms_operator_webhook_destek']) ? 1 : 0,
                     'sms_operator_otp_destek'        => isset($_POST['sms_operator_otp_destek']) ? 1 : 0,
                     'sms_operator_uc_noktalar'       => $ucNoktalarJson,
+                    'sms_operator_eposta'            => $eposta !== '' ? $eposta : null,
                     'sms_operator_aciklama'          => trim($_POST['sms_operator_aciklama'] ?? '') ?: null,
                     'sms_operator_sira'              => (int)($_POST['sms_operator_sira'] ?? 0),
                     'Durum'                          => isset($_POST['Durum']) ? 1 : 0,
@@ -637,6 +644,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <input type="number" class="form-control" id="sms_operator_sira" name="sms_operator_sira" min="0" value="0">
                                     </div>
 
+                                    <div class="col-md-12">
+                                        <label for="sms_operator_eposta" class="form-label">E-posta</label>
+                                        <input type="email" class="form-control" id="sms_operator_eposta" name="sms_operator_eposta" maxlength="255">
+                                        <small class="text-muted">SMS aktivasyonunda operatöre hazırlanan mail taslağının alıcısı</small>
+                                    </div>
                                     <div class="col-md-12">
                                         <label for="sms_operator_aciklama" class="form-label">Açıklama</label>
                                         <textarea class="form-control" id="sms_operator_aciklama" name="sms_operator_aciklama" rows="2" maxlength="500"></textarea>
@@ -1112,6 +1124,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         document.getElementById('sms_operator_zaman_asimi').value = o.sms_operator_zaman_asimi || 30;
                         document.getElementById('sms_operator_vars_gecerlilik').value = o.sms_operator_vars_gecerlilik || 60;
                         document.getElementById('sms_operator_sira').value = o.sms_operator_sira || 0;
+                        document.getElementById('sms_operator_eposta').value = o.sms_operator_eposta || '';
                         document.getElementById('sms_operator_aciklama').value = o.sms_operator_aciklama || '';
 
                         document.getElementById('sms_operator_gonderici_zorunlu').checked = o.sms_operator_gonderici_zorunlu == 1;

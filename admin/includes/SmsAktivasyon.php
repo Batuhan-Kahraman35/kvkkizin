@@ -11,8 +11,17 @@ class SmsAktivasyon {
 
     const HESAP_ACILACAK  = 'HESAP_ACILACAK';
     const EVRAK_BEKLENIYOR = 'EVRAK_BEKLENIYOR';
+    const OPERATOR_KONTROL = 'OPERATOR_KONTROL';
     const TEST_EDILECEK   = 'TEST_EDILECEK';
     const TAMAMLANDI      = 'TAMAMLANDI';
+
+    /** Mesaj şablonunda kullanılabilen alanlar; pencerede doldurulur (sms-aktivasyon-modal.php, asamaMesaji) */
+    const MESAJ_ALANLARI = [
+        '{firma_adi}'     => 'Firma adı',
+        '{kullanici_adi}' => 'SMS hesabının kullanıcı adı',
+        '{neden}'         => 'Yeni hesapta "SMS hesabının açılması için", askıdan dönüşte "SMS hesabı askıya alınmış, tekrar açılması için"',
+        '{eksikler}'      => 'Eksik evrak ve iletişim bilgilerinin listesi; eksik yoksa mesaj hiç çıkmaz',
+    ];
 
     /** Firma iptal değil: pasife alınma tarihi girilmemiş (h = SmsHesaplari) */
     const IPTAL_DEGIL_SQL = "NOT EXISTS (SELECT 1 FROM dbo.Firmalar p WHERE p.firma_id = h.sms_hesap_firma_id AND p.firma_pasif_tarihi IS NOT NULL)";
@@ -61,7 +70,8 @@ class SmsAktivasyon {
     public static function asamalar($db) {
         return $db->fetchAll("
             SELECT sms_hesap_asama_id, sms_hesap_asama_kod, sms_hesap_asama_adi,
-                   sms_hesap_asama_beklenen, sms_hesap_asama_renk, sms_hesap_asama_sira_no
+                   sms_hesap_asama_beklenen, sms_hesap_asama_renk, sms_hesap_asama_sira_no,
+                   sms_hesap_asama_mesaj, sms_hesap_asama_operator_mesaj
             FROM dbo.tanim_SmsHesapAsamalari
             WHERE Durum = 1
             ORDER BY sms_hesap_asama_sira_no
@@ -138,6 +148,26 @@ class SmsAktivasyon {
         if (!$db->update('SmsHesaplari', $data, ['sms_hesap_id' => (int)$hesap['sms_hesap_id']])) {
             throw new Exception('Aşama kaydedilemedi');
         }
+    }
+
+    /**
+     * Sözleşme operatör onayına gönderildi: daha önceki aşamadaki hesap operatör kontrolüne geçer.
+     * Süreçte olmayan, daha ileri aşamadaki veya firması iptal hesaba dokunulmaz.
+     *
+     * @return string|null Geçilen aşamanın adı, aşama değişmediyse null
+     */
+    public static function operatorKontroluneGecir($db, $hesapId, $userId) {
+        $hesap = $db->fetchOne("
+            SELECT h.sms_hesap_id, h.sms_hesap_asama_id, y.sms_hesap_asama_id as yeni_asama_id, y.sms_hesap_asama_adi as yeni_asama_adi
+            FROM SmsHesaplari h
+            INNER JOIN dbo.tanim_SmsHesapAsamalari a ON a.sms_hesap_asama_id = h.sms_hesap_asama_id
+            INNER JOIN dbo.tanim_SmsHesapAsamalari y ON y.sms_hesap_asama_kod = ? AND y.sms_hesap_asama_sira_no > a.sms_hesap_asama_sira_no
+            WHERE h.sms_hesap_id = ? AND " . self::IPTAL_DEGIL_SQL, [self::OPERATOR_KONTROL, (int)$hesapId]);
+        if (!$hesap) {
+            return null;
+        }
+        self::asamaYaz($db, $hesap, (int)$hesap['yeni_asama_id'], null, $userId);
+        return $hesap['yeni_asama_adi'];
     }
 
     /**

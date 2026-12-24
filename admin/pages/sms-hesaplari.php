@@ -808,7 +808,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         break;
                     }
                     $mesaj = 'Onaya gönderme: ' . $panelSonuc($sonuc);
-                    echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj . $panelLog($mesaj)]);
+                    $asamaMesaji = '';
+                    if ($sonuc['success']) {
+                        // Sözleşme gönderildi; aşama yazılamasa da sonuç başarılıdır
+                        try {
+                            $yeniAsama = SmsAktivasyon::operatorKontroluneGecir($db, $id, $user['kullanici_id']);
+                            $asamaMesaji = $yeniAsama !== null ? ". Yeni aşama: $yeniAsama." : '';
+                        } catch (Throwable $e) {
+                            error_log("SMS aktivasyon aşaması yazılamadı (Hesap ID: $id): " . $e->getMessage());
+                            $asamaMesaji = '. Uyarı: Aktivasyon aşaması değiştirilemedi, elle seçin.';
+                        }
+                    }
+                    echo json_encode(['success' => $sonuc['success'], 'message' => $mesaj . $asamaMesaji . $panelLog($mesaj)]);
                     break;
                 }
 
@@ -850,9 +861,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     SELECT h.sms_hesap_id, h.sms_hesap_firma_id, h.sms_hesap_kullanici_adi, h.sms_hesap_asama_id,
                            CONVERT(VARCHAR(10), h.sms_hesap_hatirlatma_tarihi, 23) as hatirlatma,
                            CASE WHEN h.sms_hesap_sifre = '' THEN 0 ELSE 1 END as sifre_var,
-                           f.firma_adi, f.firma_email, f.firma_kep_adresi, f.firma_internet_sitesi, t.firma_tur_adi
+                           f.firma_adi, f.firma_email, f.firma_kep_adresi, f.firma_internet_sitesi, t.firma_tur_adi,
+                           o.sms_operator_eposta
                     FROM SmsHesaplari h
                     INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
+                    LEFT JOIN SmsOperatorleri o ON h.sms_hesap_operator_id = o.sms_operator_id
                     LEFT JOIN dbo.tanim_FirmaTurleri t ON f.firma_tur_id = t.firma_tur_id
                     WHERE h.sms_hesap_id = ?
                 ", [$id]);
@@ -892,6 +905,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 SmsAktivasyon::asamaYaz($db, $hesap, $asamaId, $hatirlatma, $user['kullanici_id']);
                 echo json_encode(['success' => true, 'message' => $asamaId === null ? 'Hesap süreçten çıkarıldı' : 'Aşama kaydedildi']);
+                break;
+
+            case 'asama_mesaj_kaydet':
+                if (!$grubaGonderebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Mesaj şablonu düzenleme yetkiniz yok!']);
+                    break;
+                }
+                $asamaId = (int)($_POST['sms_hesap_asama_id'] ?? 0);
+                if (!in_array($asamaId, array_map('intval', array_column(SmsAktivasyon::asamalar($db), 'sms_hesap_asama_id')), true)) {
+                    echo json_encode(['success' => false, 'message' => 'Aşama seçin!']);
+                    break;
+                }
+                $sablon = trim(str_replace("\r\n", "\n", (string)($_POST['mesaj'] ?? '')));
+                $operatorSablon = trim(str_replace("\r\n", "\n", (string)($_POST['operator_mesaj'] ?? '')));
+                if (max(mb_strlen($sablon, 'UTF-8'), mb_strlen($operatorSablon, 'UTF-8')) > 1000) {
+                    echo json_encode(['success' => false, 'message' => 'Mesaj en fazla 1000 karakter olabilir!']);
+                    break;
+                }
+                preg_match_all('/\{[^{}]*\}/u', $sablon . "\n" . $operatorSablon, $kullanilan);
+                $tanimsiz = array_diff($kullanilan[0], array_keys(SmsAktivasyon::MESAJ_ALANLARI));
+                if ($tanimsiz) {
+                    echo json_encode(['success' => false, 'message' => 'Tanımsız alan: ' . implode(', ', $tanimsiz)]);
+                    break;
+                }
+
+                $db->update('dbo.tanim_SmsHesapAsamalari', [
+                    'sms_hesap_asama_mesaj'          => $sablon !== '' ? $sablon : null,
+                    'sms_hesap_asama_operator_mesaj' => $operatorSablon !== '' ? $operatorSablon : null,
+                    'GuncellemeTarihi'               => date('Y-m-d H:i:s'),
+                    'GuncelleyenKullanici'           => $user['kullanici_id'],
+                ], ['sms_hesap_asama_id' => $asamaId]);
+                echo json_encode(['success' => true, 'message' => 'Mesaj şablonları kaydedildi', 'mesaj' => $sablon, 'operator_mesaj' => $operatorSablon]);
                 break;
 
             case 'gonderici_getir':
@@ -1129,6 +1174,11 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
                         <div class="card-header">
                             <h3 class="card-title">SMS Hesap Listesi</h3>
                             <div class="card-tools">
+                                <?php if ($grubaGonderebilir): ?>
+                                <button type="button" class="btn btn-secondary btn-sm" data-bs-toggle="modal" data-bs-target="#sablonModal">
+                                    <i class="bi bi-chat-left-text"></i> Mesaj Şablonları
+                                </button>
+                                <?php endif; ?>
                                 <?php if ($permissions['can_edit']): ?>
                                 <button type="button" class="btn btn-success btn-sm" onclick="testSmsAc()">
                                     <i class="bi bi-send"></i> Test SMS Gönder
@@ -1167,6 +1217,51 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
 
         <?php include __DIR__ . '/../includes/footer.php'; ?>
     </div>
+
+    <?php if ($grubaGonderebilir): ?>
+    <!-- Mesaj Şablonları Modal -->
+    <div class="modal fade" id="sablonModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-chat-left-text"></i> Mesaj Şablonları</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <form id="sablonForm">
+                    <div class="modal-body">
+                        <div class="mb-3">
+                            <label for="sablon_asama" class="form-label">Aşama</label>
+                            <select class="form-select" id="sablon_asama" name="sms_hesap_asama_id" style="width: 100%;">
+                                <?php foreach ($asamalar as $i => $a): ?>
+                                <option value="<?= (int)$a['sms_hesap_asama_id'] ?>"><?= ($i + 1) . '. ' . htmlspecialchars($a['sms_hesap_asama_adi']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+                        <div class="mb-3">
+                            <label for="sablon_mesaj" class="form-label">Grup Mesajı</label>
+                            <textarea class="form-control" id="sablon_mesaj" name="mesaj" rows="5" maxlength="1000"></textarea>
+                            <small class="text-muted">Gruba Gönder ile ÖRNEKFİRMA KVKK grubuna gider.</small>
+                        </div>
+                        <div class="mb-3">
+                            <label for="sablon_operator_mesaj" class="form-label">Operatör Mesajı</label>
+                            <textarea class="form-control" id="sablon_operator_mesaj" name="operator_mesaj" rows="5" maxlength="1000"></textarea>
+                            <small class="text-muted">Kopyalanıp operatöre elle iletilir. Boş bırakılan mesaj o aşamada gösterilmez.</small>
+                        </div>
+                        <div class="small">
+                            <?php foreach (SmsAktivasyon::MESAJ_ALANLARI as $alan => $aciklama): ?>
+                            <div><code><?= htmlspecialchars($alan) ?></code> <?= htmlspecialchars($aciklama) ?></div>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> İptal</button>
+                        <button type="submit" class="btn btn-primary" id="btnSablonKaydet"><i class="bi bi-save"></i> Kaydet</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
 
     <!-- Hesap Modal -->
     <div class="modal fade" id="hesapModal" tabindex="-1" aria-hidden="true">
@@ -1439,6 +1534,28 @@ $asamaDuzenlenebilir = $permissions['can_edit'];
             loadOperatorler();
             loadHesapList();
             loadStats();
+
+            // Mesaj şablonları: seçilen aşamanın kayıtlı metni gösterilir
+            const sablonGoster = () => {
+                const a = asamalar.find(x => String(x.sms_hesap_asama_id) === $('#sablon_asama').val());
+                $('#sablon_mesaj').val(a?.sms_hesap_asama_mesaj || '');
+                $('#sablon_operator_mesaj').val(a?.sms_hesap_asama_operator_mesaj || '');
+            };
+            $('#sablon_asama').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#sablonModal') }).on('change', sablonGoster);
+            $('#sablonModal').on('show.bs.modal', sablonGoster);
+            $('#sablonForm').on('submit', function(e) {
+                e.preventDefault();
+                const a = asamalar.find(x => String(x.sms_hesap_asama_id) === $('#sablon_asama').val());
+                const $btn = $('#btnSablonKaydet').prop('disabled', true);
+                $.post(ASAMA_ADRES, $(this).serialize() + '&action=asama_mesaj_kaydet', function(response) {
+                    showToast(response.message, response.success ? 'success' : 'error');
+                    if (response.success) {
+                        a.sms_hesap_asama_mesaj = response.mesaj;
+                        a.sms_hesap_asama_operator_mesaj = response.operator_mesaj;
+                    }
+                }, 'json').fail(() => showToast('Şablon kaydedilemedi', 'error'))
+                  .always(() => $btn.prop('disabled', false));
+            });
 
             $('#hesapForm').on('submit', function(e) {
                 e.preventDefault();

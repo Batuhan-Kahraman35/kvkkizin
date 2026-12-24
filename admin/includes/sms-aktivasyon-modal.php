@@ -61,6 +61,16 @@
                                 </div>
                                 <?php endif; ?>
                             </div>
+                            <div class="col-md-12 d-none" id="asamaOperatorAlani">
+                                <div class="d-flex justify-content-between align-items-center mb-1">
+                                    <label for="asama_operator_mesaj" class="form-label mb-0">Operatöre İletilecek Mesaj</label>
+                                    <div>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary" id="btnOperatorKopyala"><i class="bi bi-clipboard"></i> Kopyala</button>
+                                        <button type="button" class="btn btn-sm btn-outline-primary" id="btnOperatorMail"><i class="bi bi-envelope"></i> Mail Taslağı</button>
+                                    </div>
+                                </div>
+                                <textarea class="form-control" id="asama_operator_mesaj" rows="5" maxlength="1000"></textarea>
+                            </div>
                         </div>
                     </div>
                     <div class="modal-footer">
@@ -170,7 +180,9 @@
             asamaModal = new bootstrap.Modal(document.getElementById('asamaModal'));
             $('#asama_id').select2({ theme: 'bootstrap-5', width: '100%', dropdownParent: $('#asamaModal') })
                 .on('change', asamaBeklenenGoster);
-            $('#btnMesajKopyala').on('click', asamaMesajKopyala);
+            $('#btnMesajKopyala').on('click', () => asamaMesajKopyala('#asama_mesaj'));
+            $('#btnOperatorKopyala').on('click', () => asamaMesajKopyala('#asama_operator_mesaj'));
+            $('#btnOperatorMail').on('click', () => window.open(operatorMailAdresi(), '_blank', 'noopener'));
             $('#btnGrubaGonder').on('click', grubaGonder);
             $('#btnSozlesmeIndir').on('click', () => sozlesmeGetir(ek => {
                 const a = document.createElement('a');
@@ -190,36 +202,46 @@
             $('#asamaBeklenen').text(a && a.sms_hesap_asama_beklenen ? 'Beklenen: ' + a.sms_hesap_asama_beklenen : '');
             $('#asama_hatirlatma').prop('disabled', !a);
 
-            const mesaj = asamaMesaji(a ? a.sms_hesap_asama_kod : '');
+            const mesaj = asamaMesaji(a ? a.sms_hesap_asama_mesaj : '');
             $('#asama_mesaj').val(mesaj);
             $('#asamaMesajAlani').toggleClass('d-none', !mesaj);
+            const operatorMesaj = asamaMesaji(a ? a.sms_hesap_asama_operator_mesaj : '');
+            $('#asama_operator_mesaj').val(operatorMesaj);
+            $('#asamaOperatorAlani').toggleClass('d-none', !operatorMesaj);
+            $('#btnOperatorMail').toggleClass('d-none', !asamaHesap?.sms_operator_eposta);
             $('#asama_ek').val('');
             $('#asamaEkAlani').toggleClass('d-none', !a || a.sms_hesap_asama_kod !== 'IMZA_BEKLENIYOR');
         }
 
-        // Grupta istenecek metin: evrak ve imza aşamalarında üretilir, diğerlerinde boş döner
-        function asamaMesaji(kod) {
+        // Aşamanın mesaj şablonunu hesabın bilgileriyle doldurur; şablon yoksa veya istenecek eksik kalmadıysa boş döner
+        function asamaMesaji(sablon) {
             const h = asamaHesap;
-            if (!h) return '';
-            if (kod === 'EVRAK_BEKLENIYOR') {
-                // Sözleşme imza aşamasında istenir
-                const eksik = h.belgeler.filter(b => Number(b.belge_sayisi) === 0 && b.belge_tipi_kod !== 'SOZLESME');
-                // Firma kartında boş olan iletişim bilgileri de istenir; web sitesi tek başına mesaj sebebi olmaz
-                const bilgi = [];
-                if (!h.firma_email) bilgi.push('- E-posta adresi');
-                if (!h.firma_kep_adresi) bilgi.push('- KEP adresi');
-                if (!eksik.length && !bilgi.length) return '';
-                if (!h.firma_internet_sitesi) bilgi.push('- Web sitesi (varsa)');
+            if (!h || !sablon) return '';
+            const eksikler = asamaEksikleri(h);
+            if (sablon.includes('{eksikler}') && !eksikler) return '';
+            const alanlar = {
+                '{firma_adi}': h.firma_adi,
+                '{kullanici_adi}': h.sms_hesap_kullanici_adi,
                 // Şifresi olan hesap daha önce açılmıştır: askıdan dönüş; yoksa yeni hesap
-                const neden = Number(h.sifre_var) ? 'SMS hesabı askıya alınmış, tekrar açılması için' : 'SMS hesabının açılması için';
-                if (!eksik.length) return `${h.firma_adi}\n${neden} şu bilgileri iletir misiniz\n\n` + bilgi.join('\n');
-                return `${h.firma_adi}\n${neden} eksik evrakları gönderir misiniz\n\n` + eksik.map(b => '- ' + b.belge_tipi_adi).join('\n') +
-                    (bilgi.length ? '\n\nŞu bilgileri de iletir misiniz\n\n' + bilgi.join('\n') : '');
-            }
-            if (kod === 'IMZA_BEKLENIYOR') {
-                return `${h.firma_adi}\nSMS sözleşmesini ekte gönderiyorum, her sayfasını kaşeleyip imzalatıp bana tekrar iletir misiniz`;
-            }
-            return '';
+                '{neden}': Number(h.sifre_var) ? 'SMS hesabı askıya alınmış, tekrar açılması için' : 'SMS hesabının açılması için',
+                '{eksikler}': eksikler
+            };
+            return sablon.replace(/\{[a-z_]+\}/g, alan => alanlar[alan] ?? alan);
+        }
+
+        // Eksik evrak ve iletişim bilgilerini isteyen metin; eksik yoksa boş döner
+        function asamaEksikleri(h) {
+            // Sözleşme imza aşamasında istenir
+            const eksik = h.belgeler.filter(b => Number(b.belge_sayisi) === 0 && b.belge_tipi_kod !== 'SOZLESME');
+            // Firma kartında boş olan iletişim bilgileri de istenir; web sitesi tek başına mesaj sebebi olmaz
+            const bilgi = [];
+            if (!h.firma_email) bilgi.push('- E-posta adresi');
+            if (!h.firma_kep_adresi) bilgi.push('- KEP adresi');
+            if (!eksik.length && !bilgi.length) return '';
+            if (!h.firma_internet_sitesi) bilgi.push('- Web sitesi (varsa)');
+            if (!eksik.length) return 'şu bilgileri iletir misin?\n\n' + bilgi.join('\n');
+            return 'eksik evrakları gönderir misin?\n\n' + eksik.map(b => '- ' + b.belge_tipi_adi).join('\n') +
+                (bilgi.length ? '\n\nŞu bilgileri de iletir misin?\n\n' + bilgi.join('\n') : '');
         }
 
         // Sözleşmeyi panelden PDF olarak alıp dosya alanına koyar
@@ -260,7 +282,7 @@
             }
             Swal.fire({
                 title: 'Gruba gönderilsin mi?',
-                html: `<div class="text-start"><div class="mb-2"><b>Alıcı:</b> ${escapeHtml(a.sms_hesap_asama_beklenen)} (WhatsApp)</div>` +
+                html: `<div class="text-start"><div class="mb-2"><b>Alıcı:</b> ÖRNEKFİRMA KVKK grubu (WhatsApp)</div>` +
                     `<div class="border rounded p-2" style="white-space: pre-wrap;">${escapeHtml(metin)}</div>` +
                     (ek ? `<div class="mt-2"><i class="bi bi-paperclip"></i> <a href="${URL.createObjectURL(ek)}" target="_blank">${escapeHtml(ek.name)}</a> <small class="text-muted">(açıp kontrol edin)</small></div>` : '') + '</div>',
                 icon: 'question', showCancelButton: true, confirmButtonText: 'Gönder', cancelButtonText: 'İptal'
@@ -280,10 +302,19 @@
             });
         }
 
-        function asamaMesajKopyala() {
-            navigator.clipboard.writeText($('#asama_mesaj').val())
+        // Gmail yeni ileti penceresi: alıcı, konu ve metin dolu açılır, göndermek kullanıcıya kalır
+        function operatorMailAdresi() {
+            const h = asamaHesap;
+            return 'https://mail.google.com/mail/?view=cm&fs=1' +
+                '&to=' + encodeURIComponent(h.sms_operator_eposta) +
+                '&su=' + encodeURIComponent(`SMS hesabı onayı - ${h.firma_adi} (${h.sms_hesap_kullanici_adi})`) +
+                '&body=' + encodeURIComponent($('#asama_operator_mesaj').val().trim());
+        }
+
+        function asamaMesajKopyala(alan) {
+            navigator.clipboard.writeText($(alan).val())
                 .then(() => showToast('Mesaj kopyalandı', 'success'))
-                .catch(() => { $('#asama_mesaj').trigger('focus').trigger('select'); showToast('Kopyalanamadı, seçili metni Ctrl+C ile kopyalayın', 'warning'); });
+                .catch(() => { $(alan).trigger('focus').trigger('select'); showToast('Kopyalanamadı, seçili metni Ctrl+C ile kopyalayın', 'warning'); });
         }
 
         function asamaAc(id) {
@@ -603,7 +634,7 @@
                 '<div class="text-danger">Gönderdikten sonra bilgiler ve evraklar panelde kilitlenir, geri alınamaz.</div>' +
                 '<div class="mt-2">İmzalı sözleşme dahil tüm evrakların yüklendiğinden emin olun.</div>',
                 { action: 'panel_onay', sms_hesap_id: panelVeri.hesapId },
-                () => panelModal.hide());
+                () => { panelModal.hide(); asamaYenile(); });
         }
         <?php endif; ?>
 
