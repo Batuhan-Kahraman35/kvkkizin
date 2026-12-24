@@ -45,7 +45,7 @@ class SmsPanelGonderim {
         'businessOutdoorNr'         => ['Dış Kapı No', 'Adres', 10, 3],
         'businessIndoorNr'          => ['İç Kapı No', 'Adres', 10, 3],
         'businessZipcode'           => ['Posta Kodu', 'Adres', 5, 4],
-        'businessAddressCode'       => ['Adres Kodu (10 hane)', 'Adres', 20, 8],
+        'businessAddressCode'       => ['Adres Kodu (10 hane veya konum)', 'Adres', 20, 8],
         'authorizedPersonFirstName' => ['Ad', 'Yetkili', 50, 6],
         'authorizedPersonLastName'  => ['Soyad', 'Yetkili', 50, 6],
         'authorizedPersonIdentityNr' => ['TC Kimlik No', 'Yetkili', 11, 4],
@@ -165,7 +165,7 @@ class SmsPanelGonderim {
         } elseif (!preg_match('/^\d{5}$/', $alanlar['businessZipcode'])) {
             $hata = 'Posta kodu 5 hane olmalı!';
         } elseif (!preg_match('/^(\d{10}|\d{2}.\d{6}  \d{2}.\d{6})$/', $alanlar['businessAddressCode'])) {
-            $hata = 'Adres kodu 10 hane olmalı!';
+            $hata = 'Adres kodu 10 hane olmalı veya haritadan seçilmeli!';
         } elseif (!self::tcGecerli($alanlar['authorizedPersonIdentityNr'])) {
             $hata = 'TC kimlik no geçersiz!';
         } elseif (!$dogum || $dogum->format('Y-m-d') !== $alanlar['birthDate'] || $dogum > new DateTime()) {

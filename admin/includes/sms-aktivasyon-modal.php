@@ -102,6 +102,11 @@
                                     <option value="<?= $kod ?>"><?= htmlspecialchars($ad) ?></option>
                                     <?php endforeach; ?>
                                 </select>
+                                <?php elseif ($alan === 'businessAddressCode'): ?>
+                                <div class="input-group">
+                                    <input type="text" class="form-control panel-alan" id="panel_<?= $alan ?>" name="<?= $alan ?>" maxlength="<?= $uzunluk ?>">
+                                    <button type="button" class="btn btn-outline-primary panel-islem" id="btnKonumSec"><i class="bi bi-geo-alt"></i> Konum Seç</button>
+                                </div>
                                 <?php else: ?>
                                 <input type="<?= $alan === 'birthDate' ? 'date' : 'text' ?>" class="form-control panel-alan" id="panel_<?= $alan ?>" name="<?= $alan ?>" maxlength="<?= $uzunluk ?>">
                                 <?php endif; ?>
@@ -123,6 +128,33 @@
             </div>
         </div>
     </div>
+
+    <!-- Konum Seç Modal -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous">
+    <div class="modal fade" id="konumModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="bi bi-geo-alt"></i> Konum Seç</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <div class="modal-body">
+                    <form id="konumForm" class="input-group mb-2" autocomplete="off">
+                        <input type="text" class="form-control" id="konumAdres" maxlength="200" aria-label="Adres">
+                        <button type="submit" class="btn btn-primary" id="btnKonumAra"><i class="bi bi-search"></i> Ara</button>
+                    </form>
+                    <div class="list-group mb-2" id="konumSonuclar"></div>
+                    <div id="konumHarita" style="height: 380px;"></div>
+                    <small class="text-muted">Ara'ya basınca kutudaki adres OpenStreetMap'e gönderilir. Kapı numarası çoğu zaman bulunmaz, işaretçiyi sürükleyip binanın üzerine getirin.</small>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> Kapat</button>
+                    <button type="button" class="btn btn-primary" id="btnKonumKaydet" disabled><i class="bi bi-check-circle"></i> Kaydet</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
     <?php endif; ?>
 
     <?php endif; ?>
@@ -350,6 +382,95 @@
             $('#btnPanelOnay').prop('disabled', panelVeri.kilitli || !panelVeri.sozlesme_var);
         }
 
+        // ---- Konum Seç: panel, Adres Kodu alanında 10 haneli kod yerine koordinat da kabul eder ----
+        let konumModal, konumHarita = null, konumIsaret = null, konumPosta = '';
+
+        $(function() {
+            konumModal = new bootstrap.Modal(document.getElementById('konumModal'));
+            $('#btnKonumSec').on('click', () => {
+                // İki pencere üst üste açılmaz
+                $('#panelModal').one('hidden.bs.modal', () => konumModal.show());
+                panelModal.hide();
+            });
+            $('#konumModal').on('shown.bs.modal', konumAc).on('hidden.bs.modal', () => panelModal.show());
+            $('#konumForm').on('submit', e => { e.preventDefault(); konumAra(); });
+            $('#btnKonumKaydet').on('click', konumKaydet);
+        });
+
+        function konumAc() {
+            const al = alan => String($('#panel_' + alan).val() || '').trim();
+            if (!konumHarita) {
+                konumHarita = L.map('konumHarita');
+                L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin',
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+                }).addTo(konumHarita);
+                konumHarita.on('click', e => konumIsaretle(e.latlng, false));
+            }
+            konumHarita.invalidateSize();
+            if (konumIsaret) konumIsaret.remove();
+            konumIsaret = null;
+            konumPosta = '';
+            $('#btnKonumKaydet').prop('disabled', true);
+            $('#konumSonuclar').empty();
+            $('#konumAdres').val([(al('businessStreet') + ' ' + al('businessOutdoorNr')).trim(), al('businessNeighborhood'), al('businessTown'), al('businessCity')].filter(Boolean).join(', '));
+
+            const kayitli = al('businessAddressCode').match(/^(\d{2}\.\d{6})  (\d{2}\.\d{6})$/);
+            if (kayitli) {
+                konumIsaretle([kayitli[1], kayitli[2]], true);
+            } else {
+                konumHarita.setView([39, 35], 5);
+            }
+        }
+
+        function konumIsaretle(yer, ortala) {
+            if (konumIsaret) {
+                konumIsaret.setLatLng(yer);
+            } else {
+                konumIsaret = L.marker(yer, { draggable: true }).addTo(konumHarita);
+            }
+            if (ortala) konumHarita.setView(yer, 17);
+            $('#btnKonumKaydet').prop('disabled', false);
+        }
+
+        function konumAra() {
+            const adres = $('#konumAdres').val().trim();
+            if (!adres) {
+                showToast('Adres yazın', 'warning');
+                return;
+            }
+            const $btn = $('#btnKonumAra').prop('disabled', true);
+            $('#konumSonuclar').empty();
+            $.getJSON('https://nominatim.openstreetmap.org/search', { format: 'jsonv2', addressdetails: 1, limit: 5, countrycodes: 'tr', 'accept-language': 'tr', q: adres }, sonuclar => {
+                if (!sonuclar.length) {
+                    showToast('Adres bulunamadı, kapı no veya mahalleyi silip tekrar arayın', 'warning');
+                    return;
+                }
+                const sec = s => {
+                    // Posta kodu yalnız sokak düzeyindeki sonuçtan alınır
+                    konumPosta = s.place_rank >= 26 && /^\d{5}$/.test(s.address.postcode || '') ? s.address.postcode : '';
+                    konumIsaretle([s.lat, s.lon], true);
+                };
+                $('#konumSonuclar').append(sonuclar.map(s => $('<button type="button" class="list-group-item list-group-item-action py-1 small">').text(s.display_name).on('click', () => sec(s))));
+                sec(sonuclar[0]);
+            }).fail(() => showToast('Harita servisine ulaşılamadı', 'error'))
+              .always(() => $btn.prop('disabled', false));
+        }
+
+        function konumKaydet() {
+            const yer = konumIsaret.getLatLng();
+            const kod = yer.lat.toFixed(6) + '  ' + yer.lng.toFixed(6);
+            if (!/^\d{2}\.\d{6}  \d{2}\.\d{6}$/.test(kod)) {
+                showToast('Türkiye içinde bir konum seçin', 'warning');
+                return;
+            }
+            $('#panel_businessAddressCode').val(kod).trigger('change');
+            if (konumPosta && !$('#panel_businessZipcode').val().trim()) {
+                $('#panel_businessZipcode').val(konumPosta).trigger('change');
+                showToast('Posta kodu haritadan önerildi, kontrol edin', 'info');
+            }
+            konumModal.hide();
+        }
         // Ne gönderileceği gösterilir, onaylanırsa tek istek atılır
         function panelGonder(baslik, icerik, veri, bitince) {
             Swal.fire({
