@@ -458,7 +458,8 @@
                 v.hesapId = id;
                 $('#panelBilgi').html(`<b>${escapeHtml(asamaHesap.firma_adi)}</b> · <code>${escapeHtml(v.kullanici_adi)}</code><br>` +
                     `<small>Paneldeki sözleşme: <b>${escapeHtml(v.durum_adi)}</b>. ` +
-                    (v.kilitli ? 'Panelde kilitli, değiştirilemez.' : 'Kırmızı alanlar boş, evraklara bakıp doldurun. Kimlik bilgileri kvkkizin\'e kaydedilmez.') + '</small>');
+                    (v.kilitli ? 'Panelde kilitli, değiştirilemez.' : 'Kırmızı alanlar boş, evraklara bakıp doldurun. Burada yazdıklarınız yalnız panele gider, firma kartına işlenmez.') + '</small>' +
+                    (!v.kilitli && v.yetkili_uyari ? `<div class="small text-warning-emphasis"><i class="bi bi-exclamation-triangle"></i> ${escapeHtml(v.yetkili_uyari)}</div>` : ''));
                 $('.panel-alan').not('#panel_businessCity, #panel_businessTown').each(function() {
                     $(this).val(v.degerler[this.name]).trigger('change');
                 });
@@ -486,22 +487,31 @@
         }
 
         // ---- Konum Seç: panel, Adres Kodu alanında 10 haneli kod yerine koordinat da kabul eder ----
-        let konumModal, konumHarita = null, konumIsaret = null, konumPosta = '';
+        // konumHedef: haritayı açan pencere ve doldurulacak alanlar (Panele Gönder veya Firma Düzenle)
+        let konumModal, konumHedef = null, konumHarita = null, konumIsaret = null, konumPosta = '';
 
         $(function() {
             konumModal = new bootstrap.Modal(document.getElementById('konumModal'));
-            $('#btnKonumSec').on('click', () => {
-                // İki pencere üst üste açılmaz
-                $('#panelModal').one('hidden.bs.modal', () => konumModal.show());
-                panelModal.hide();
-            });
-            $('#konumModal').on('shown.bs.modal', konumAc).on('hidden.bs.modal', () => panelModal.show());
+            $('#btnKonumSec').on('click', () => konumSecAc({
+                pencere: '#panelModal', modal: panelModal, kod: '#panel_businessAddressCode', posta: '#panel_businessZipcode',
+                adres: () => {
+                    const al = alan => String($('#panel_' + alan).val() || '').trim();
+                    return [(al('businessStreet') + ' ' + al('businessOutdoorNr')).trim(), al('businessNeighborhood'), al('businessTown'), al('businessCity')];
+                }
+            }));
+            $('#konumModal').on('shown.bs.modal', konumAc).on('hidden.bs.modal', () => konumHedef.modal.show());
             $('#konumForm').on('submit', e => { e.preventDefault(); konumAra(); });
             $('#btnKonumKaydet').on('click', konumKaydet);
         });
 
+        function konumSecAc(hedef) {
+            konumHedef = hedef;
+            // İki pencere üst üste açılmaz
+            $(hedef.pencere).one('hidden.bs.modal', () => konumModal.show());
+            hedef.modal.hide();
+        }
+
         function konumAc() {
-            const al = alan => String($('#panel_' + alan).val() || '').trim();
             if (!konumHarita) {
                 konumHarita = L.map('konumHarita');
                 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -516,9 +526,9 @@
             konumPosta = '';
             $('#btnKonumKaydet').prop('disabled', true);
             $('#konumSonuclar').empty();
-            $('#konumAdres').val([(al('businessStreet') + ' ' + al('businessOutdoorNr')).trim(), al('businessNeighborhood'), al('businessTown'), al('businessCity')].filter(Boolean).join(', '));
+            $('#konumAdres').val(konumHedef.adres().filter(Boolean).join(', '));
 
-            const kayitli = al('businessAddressCode').match(/^(\d{2}\.\d{6})  (\d{2}\.\d{6})$/);
+            const kayitli = $(konumHedef.kod).val().trim().match(/^(\d{2}\.\d{6})  (\d{2}\.\d{6})$/);
             if (kayitli) {
                 konumIsaretle([kayitli[1], kayitli[2]], true);
             } else {
@@ -567,9 +577,9 @@
                 showToast('Türkiye içinde bir konum seçin', 'warning');
                 return;
             }
-            $('#panel_businessAddressCode').val(kod).trigger('change');
-            if (konumPosta && !$('#panel_businessZipcode').val().trim()) {
-                $('#panel_businessZipcode').val(konumPosta).trigger('change');
+            $(konumHedef.kod).val(kod).trigger('change');
+            if (konumPosta && !$(konumHedef.posta).val().trim()) {
+                $(konumHedef.posta).val(konumPosta).trigger('change');
                 showToast('Posta kodu haritadan önerildi, kontrol edin', 'info');
             }
             konumModal.hide();

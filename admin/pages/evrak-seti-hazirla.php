@@ -906,7 +906,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $(this).removeClass('satir-eksik');
                 if (!d) return;
                 if (!kullanilan.has(d.kod)) {
-                    $rozet.html('<span class="badge text-bg-light border">Kullanılmıyor</span>');
+                    $rozet.html('<span class="badge text-bg-light border">Seçili evraklarda geçmiyor</span>');
                 } else if (!d.deger && d.zorunlu == 1) {
                     $rozet.html('<span class="badge text-bg-danger">Eksik</span>');
                     $(this).addClass('satir-eksik');

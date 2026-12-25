@@ -11,6 +11,8 @@ require_once __DIR__ . '/../includes/SertifikaServis.php';
 require_once __DIR__ . '/../includes/SmsPanel.php';
 require_once __DIR__ . '/../includes/SmsAktivasyon.php';
 require_once __DIR__ . '/../includes/SmsPanelGonderim.php';
+require_once __DIR__ . '/../includes/FirmaAdres.php';
+require_once __DIR__ . '/../includes/FirmaYetkili.php';
 requireAuth();
 
 $user = Auth::user();
@@ -47,6 +49,19 @@ $sadeceKendiKayitlari = !empty($permissions['can_view_own_records']);
 // Personel Yönetimi sayfasına erişim yetkisi (satır bazlı personel butonu için)
 $personelPermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'personel-yonetimi.php');
 $personelErisimi = !empty($personelPermissions['has_access']);
+
+// Yetkili personel bölümü: Personel Yönetimi yetkileri ve kapsamı geçerlidir
+$yetkiliFirmaScope = PageAuth::firmaScopeIds($personelPermissions, $user['firma_id'] ?? null);
+$yetkiliDepartmanScope = $personelErisimi ? PageAuth::departmanScopeIds($personelPermissions, $user['departman_id'] ?? null) : [];
+$yetkiliBolumu = $personelErisimi && empty($personelPermissions['can_view_own_records'])
+    && ($yetkiliDepartmanScope === null || in_array(FirmaYetkili::departmanId($db), $yetkiliDepartmanScope, true));
+$yetkiliYetki = [
+    'ekle'    => $yetkiliBolumu && !empty($personelPermissions['can_add']),
+    'duzenle' => $yetkiliBolumu && !empty($personelPermissions['can_edit']),
+];
+// Yeni firmada üst firmanın kapsamına bakılır
+$yetkiliKapsamda = fn($firmaId, $ustFirmaId = null) => $yetkiliBolumu
+    && ($yetkiliFirmaScope === null || in_array((int)($firmaId ?: $ustFirmaId), $yetkiliFirmaScope, true));
 
 // Firma Belgeleri sayfası yetkileri (satır bazlı belge butonu ve belge modalı için)
 $belgePermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'firma-belgeleri.php');
@@ -144,8 +159,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 if ($search) {
-                    $whereConditions[] = "(f.firma_adi LIKE ? OR f.firma_ticari_unvan LIKE ? OR f.firma_vkn_tc LIKE ? OR f.firma_email LIKE ? OR f.firma_kep_adresi LIKE ? OR f.firma_yetkili_ad_soyad LIKE ? OR f.firma_irtibat_kisisi LIKE ?)";
-                    $params[] = "%$search%";
+                    $whereConditions[] = "(f.firma_adi LIKE ? OR f.firma_ticari_unvan LIKE ? OR f.firma_vkn_tc LIKE ? OR f.firma_email LIKE ? OR f.firma_kep_adresi LIKE ?
+                        OR EXISTS (SELECT 1 FROM Kullanicilar y INNER JOIN Kullanici_Departmanlar yd ON yd.departman_id = y.kullanici_departman_id
+                                   WHERE y.kullanici_firma_id = f.firma_id AND y.kullanici_durum = 1 AND yd.departman_kod = '" . FirmaYetkili::DEPARTMAN_KODU . "'
+                                     AND CONCAT(y.kullanici_ad, ' ', y.kullanici_soyad) LIKE ?))";
                     $params[] = "%$search%";
                     $params[] = "%$search%";
                     $params[] = "%$search%";
@@ -202,8 +219,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         f.firma_internet_sitesi,
                         f.firma_kep_adresi,
                         f.firma_email,
-                        f.firma_yetkili_ad_soyad,
-                        f.firma_irtibat_kisisi,
                         f.firma_max_alt_firma_sayisi,
                         f.firma_max_kullanici_sayisi,
                         f.firma_durum,
@@ -233,6 +248,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     WHERE $whereClause
                     ORDER BY f.firma_adi
                 ", $params);
+
+                // Tablonun arama kutusu için: personel (Personel Yönetimi kapsamında) ve SMS kullanıcı adları
+                $aramaEkleri = [];
+                if ($personelErisimi) {
+                    [$scopeSql, $scopeParams] = PageAuth::firmaScopeWhere($yetkiliFirmaScope, 'kullanici_firma_id');
+                    if (!empty($personelPermissions['can_view_own_records'])) {
+                        $scopeSql .= " AND kullanici_olusturan_id = ?";
+                        $scopeParams[] = $user['kullanici_id'];
+                    }
+                    foreach ($db->fetchAll("SELECT kullanici_firma_id, kullanici_ad, kullanici_soyad, kullanici_email, kullanici_telefon
+                                            FROM Kullanicilar WHERE kullanici_firma_id IS NOT NULL AND $scopeSql", $scopeParams) as $k) {
+                        // Telefon 90 ile kayıtlı, 0 ile yazılınca da bulunur
+                        $telefon = substr((string)$k['kullanici_telefon'], -10);
+                        $aramaEkleri[$k['kullanici_firma_id']][] = "{$k['kullanici_ad']} {$k['kullanici_soyad']} {$k['kullanici_email']} {$k['kullanici_telefon']}" . ($telefon !== '' ? " 0$telefon" : '');
+                    }
+                }
+                if ($smsErisimi) {
+                    foreach ($db->fetchAll("SELECT sms_hesap_firma_id, sms_hesap_kullanici_adi FROM SmsHesaplari WHERE sms_hesap_kullanici_adi <> ''") as $h) {
+                        $aramaEkleri[$h['sms_hesap_firma_id']][] = $h['sms_hesap_kullanici_adi'];
+                    }
+                }
+                foreach ($firmaList as &$f) {
+                    $f['arama_ek'] = implode(' | ', $aramaEkleri[$f['firma_id']] ?? []);
+                }
+                unset($f);
                 echo json_encode(['success' => true, 'data' => $firmaList]);
                 break;
 
@@ -250,8 +290,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $firma['iptal_belge_id'] = $iptalBelge['firma_belge_id'] ?? null;
                     $firma['iptal_belge_dosya_adi'] = $iptalBelge['firma_belge_dosya_adi'] ?? null;
                 }
+                if ($firma) {
+                    $firma += FirmaAdres::getir($db, $firmaid);
+                    $firma['ilceler'] = FirmaAdres::ilceler($db, $firma['firma_il_id']);
+                    $firma['yetkililer'] = $yetkiliKapsamda($firmaid) ? FirmaYetkili::liste($db, $firmaid) : null;
+                }
                 $firma['sms_hesap_var'] = (bool)$db->fetchOne("SELECT TOP 1 sms_hesap_id FROM SmsHesaplari WHERE sms_hesap_firma_id = ?", [$firmaid]);
                 echo json_encode(['success' => true, 'data' => $firma]);
+                break;
+
+            case 'ilceler':
+                echo json_encode(['success' => true, 'data' => FirmaAdres::ilceler($db, $_POST['il_id'] ?? 0)]);
                 break;
 
             case 'panel_bul':
@@ -297,8 +346,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         'firma_telefon'          => $k['telefon'],
                         'firma_email'            => $k['email'],
                         'firma_il_id'            => $k['il_id'],
-                        'firma_yetkili_ad_soyad' => mb_substr($k['yetkili_ad'], 0, 150),
-                    ],
+                    ] + $k['adres_parcalari'],
+                    'yetkili'       => $yetkiliKapsamda($firmaid) ? $k['yetkili'] : null,
+                    'il_adi'        => $k['il_adi'],
+                    'ilce_adi'      => $k['ilce_adi'],
+                    'ilceler'       => $k['il_id'] ? FirmaAdres::ilceler($db, $k['il_id']) : [],
                 ]]);
                 break;
 
@@ -403,6 +455,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                $adres = FirmaAdres::dogrula($db, $_POST, $ilId);
+                if ($adres['hata'] !== null) {
+                    echo json_encode(['success' => false, 'message' => $adres['hata']]);
+                    break;
+                }
+                // Evrak ve sertifikaya basılan adres boşsa parçalardan oluşturulur, dolu adrese dokunulmaz
+                $adresMetni = trim($_POST['firma_adres'] ?? '');
+                $adresOlusturuldu = $adresMetni === '' && ($adresMetni = FirmaAdres::metin($db, $adres['veri'])) !== '';
+
                 if (mb_strlen(trim($_POST['firma_basvuru_formu_linki'] ?? '')) > 500) {
                     echo json_encode(['success' => false, 'message' => 'Başvuru formu linki en fazla 500 karakter olabilir!']);
                     break;
@@ -483,6 +544,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
+                // Yetkili personel bölümü; bölümü görmeyen kullanıcının kaydı yetkililere dokunmaz
+                $yetkililer = null;
+                if (isset($_POST['yetkili_bolumu']) && ($yetkiliYetki['ekle'] || $yetkiliYetki['duzenle'])) {
+                    $yetkiliSatirlari = (array)($_POST['yetkili'] ?? []);
+                    $yetkililer = FirmaYetkili::dogrula($db, $firmaid, $yetkiliSatirlari, $yetkiliYetki, $maxKullanici, $user['kullanici_id']);
+                    if ($yetkililer['hata'] === null && $yetkililer['isler'] && !$yetkiliKapsamda($firmaid, $ustFirmaId)) {
+                        $yetkililer['hata'] = 'Bu firmanın personeli için yetkiniz yok!';
+                    }
+                    if ($yetkililer['hata'] !== null) {
+                        echo json_encode(['success' => false, 'message' => $yetkililer['hata']]);
+                        break;
+                    }
+                }
+
                 // Tarihli pasife alma: tarih gelince cron (firma_pasif_tarihi) firmayı pasife alır
                 $firmaDurum = isset($_POST['firma_durum']) ? 1 : 0;
                 $pasifTarihi = trim($_POST['firma_pasif_tarihi'] ?? '');
@@ -529,15 +604,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'firma_tur_id'               => $firmaTurId,
                     'firma_vkn_tc'               => $vknTc,
                     'firma_ticari_unvan'         => trim($_POST['firma_ticari_unvan'] ?? '') ?: null,
-                    'firma_adres'                => trim($_POST['firma_adres'] ?? '') ?: null,
+                    'firma_adres'                => $adresMetni ?: null,
                     'firma_telefon'              => trim($_POST['firma_telefon'] ?? '') ?: null,
                     'firma_internet_sitesi'      => trim($_POST['firma_internet_sitesi'] ?? '') ?: null,
                     'firma_kep_adresi'           => $kepAdresi ?: null,
                     'firma_email'                => $email ?: null,
                     'firma_il_id'                => $ilId,
                     'firma_basvuru_formu_linki'  => trim($_POST['firma_basvuru_formu_linki'] ?? '') ?: null,
-                    'firma_yetkili_ad_soyad'     => trim($_POST['firma_yetkili_ad_soyad'] ?? '') ?: null,
-                    'firma_irtibat_kisisi'       => trim($_POST['firma_irtibat_kisisi'] ?? '') ?: null,
                     'firma_max_alt_firma_sayisi' => $maxAlt,
                     'firma_max_kullanici_sayisi' => $maxKullanici,
                     'firma_durum'                => $firmaDurum,
@@ -571,9 +644,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 }
 
-                // Firma ve SMS hesabı birlikte yazılır; biri hata verirse ikisi de geri alınır
+                // Firma, adres, yetkililer ve SMS hesabı birlikte yazılır; biri hata verirse hepsi geri alınır
                 $conn = $db->getConnection();
-                if ($smsAcilacak && !sqlsrv_begin_transaction($conn)) {
+                if (!sqlsrv_begin_transaction($conn)) {
                     throw new Exception('İşlem başlatılamadı');
                 }
                 try {
@@ -591,20 +664,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $mesaj = $result ? 'Firma başarıyla eklendi' : 'Ekleme hatası';
                     }
 
+                    if (!$result) {
+                        throw new Exception($mesaj);
+                    }
+                    FirmaAdres::kaydet($db, $firmaid > 0 ? $firmaid : (int)$result, $adres['veri'], $user['kullanici_id']);
+                    if ($yetkililer && $yetkiliKapsamda($firmaid, $ustFirmaId)
+                        && FirmaYetkili::kaydet($db, $firmaid > 0 ? $firmaid : (int)$result, $yetkililer['isler'], (string)($_POST['yetkili_imza'] ?? ''), $yetkiliSatirlari, $user['kullanici_id'])) {
+                        $mesaj .= ', birden fazla aktif yetkili var, imza yetkilisini seçin';
+                    }
+                    if ($adresOlusturuldu) {
+                        $mesaj .= ', boş olan Adres alanı adres bilgilerinden oluşturuldu';
+                    }
+
                     if ($smsAcilacak) {
-                        if (!$result) {
-                            throw new Exception($mesaj);
-                        }
                         SmsAktivasyon::hesapAc($db, $firmaid > 0 ? $firmaid : (int)$result, $smsOperatorId, $smsKullaniciAdi, $smsGonderici, $user['kullanici_id']);
-                        if (!sqlsrv_commit($conn)) {
-                            throw new Exception('İşlem tamamlanamadı');
-                        }
                         $mesaj .= ', SMS aktivasyon süreci başladı';
                     }
-                } catch (Throwable $e) {
-                    if ($smsAcilacak) {
-                        sqlsrv_rollback($conn);
+                    if (!sqlsrv_commit($conn)) {
+                        throw new Exception('İşlem tamamlanamadı');
                     }
+                } catch (Throwable $e) {
+                    sqlsrv_rollback($conn);
                     throw $e;
                 }
                 echo json_encode(['success' => $result, 'message' => $mesaj]);
@@ -645,7 +725,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
-                $result = $db->delete('Firmalar', ['firma_id' => $firmaid]);
+                // Adres kaydı firmaya bağlıdır, birlikte silinir
+                $conn = $db->getConnection();
+                if (!sqlsrv_begin_transaction($conn)) {
+                    throw new Exception('İşlem başlatılamadı');
+                }
+                try {
+                    $db->delete('dbo.Firma_Adresleri', ['firma_id' => $firmaid]);
+                    $result = $db->delete('Firmalar', ['firma_id' => $firmaid]);
+                    if (!sqlsrv_commit($conn)) {
+                        throw new Exception('İşlem tamamlanamadı');
+                    }
+                } catch (Throwable $e) {
+                    sqlsrv_rollback($conn);
+                    throw $e;
+                }
                 echo json_encode(['success' => true, 'message' => $result ? 'Firma başarıyla silindi' : 'Silme hatası']);
                 break;
 
@@ -1000,7 +1094,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <?php if ($panelBulabilir): ?>
                         <div class="d-none mb-3" id="panelBulAlani">
                             <div class="text-end">
-                                <button type="button" class="btn btn-sm btn-outline-primary" id="btnPanelBul" title="SMS kullanıcı adıyla operatör panelinde arar, yalnız boş alanları doldurur">
+                                <button type="button" class="btn btn-sm btn-outline-primary" id="btnPanelBul" title="SMS kullanıcı adıyla operatör panelinde arar, boş alanları doldurur, farklı olanları gösterir">
                                     <i class="bi bi-search"></i> Eksikleri Panelden Bul
                                 </button>
                             </div>
@@ -1073,29 +1167,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <div class="col-md-12">
                                 <label for="firma_adres" class="form-label">Adres<?= $alanBilgi('firma_adres') ?></label>
                                 <textarea class="form-control" id="firma_adres" name="firma_adres" rows="2" maxlength="500"></textarea>
+                                <div class="form-text">Evraklara basılan adres. Boş bırakılırsa aşağıdaki bilgilerden oluşturulur.</div>
                             </div>
 
-                            <div class="col-md-6">
-                                <label for="firma_telefon" class="form-label">Telefon<?= $alanBilgi('firma_telefon') ?></label>
-                                <input type="text" class="form-control" id="firma_telefon" name="firma_telefon" maxlength="20">
-                            </div>
-
-                            <div class="col-md-6">
-                                <label for="firma_internet_sitesi" class="form-label">İnternet Sitesi<?= $alanBilgi('firma_internet_sitesi') ?></label>
-                                <input type="text" class="form-control" id="firma_internet_sitesi" name="firma_internet_sitesi" maxlength="255" placeholder="https://">
-                            </div>
-
-                            <div class="col-md-6">
-                                <label for="firma_email" class="form-label">E-posta<?= $alanBilgi('firma_email') ?></label>
-                                <input type="email" class="form-control" id="firma_email" name="firma_email" maxlength="255">
-                            </div>
-
-                            <div class="col-md-6">
-                                <label for="firma_kep_adresi" class="form-label">KEP Adresi<?= $alanBilgi('firma_kep_adresi') ?></label>
-                                <input type="email" class="form-control" id="firma_kep_adresi" name="firma_kep_adresi" maxlength="255" placeholder="Varsa">
-                            </div>
-
-                            <div class="col-md-6">
+                            <div class="col-md-4">
                                 <label for="firma_il_id" class="form-label">İl<?= $alanBilgi('firma_il_id') ?></label>
                                 <select class="form-select" id="firma_il_id" name="firma_il_id" style="width: 100%;">
                                     <option value=""></option>
@@ -1105,20 +1180,71 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 </select>
                             </div>
 
+                            <div class="col-md-4">
+                                <label for="firma_adres_ilce_id" class="form-label">İlçe</label>
+                                <select class="form-select" id="firma_adres_ilce_id" name="firma_adres_ilce_id" style="width: 100%;">
+                                    <option value=""></option>
+                                </select>
+                            </div>
+
+                            <?php foreach (['firma_adres_mahalle' => 4, 'firma_adres_cadde_sokak' => 6, 'firma_adres_dis_kapi_no' => 3, 'firma_adres_ic_kapi_no' => 3, 'firma_adres_posta_kodu' => 4] as $kolon => $genislik): ?>
+                            <div class="col-md-<?= $genislik ?>">
+                                <label for="<?= $kolon ?>" class="form-label"><?= htmlspecialchars(FirmaAdres::ALANLAR[$kolon][0]) ?></label>
+                                <input type="text" class="form-control firma-adres-alan" id="<?= $kolon ?>" name="<?= $kolon ?>" maxlength="<?= FirmaAdres::ALANLAR[$kolon][1] ?>">
+                            </div>
+                            <?php endforeach; ?>
+
+                            <div class="col-md-8">
+                                <label for="firma_adres_adres_kodu" class="form-label">Adres Kodu (10 hane veya konum)</label>
+                                <div class="input-group">
+                                    <input type="text" class="form-control firma-adres-alan" id="firma_adres_adres_kodu" name="firma_adres_adres_kodu" maxlength="<?= FirmaAdres::ALANLAR['firma_adres_adres_kodu'][1] ?>">
+                                    <?php if ($paneleGonderebilir): ?>
+                                    <button type="button" class="btn btn-outline-primary" id="btnFirmaKonumSec"><i class="bi bi-geo-alt"></i> Konum Seç</button>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_telefon" class="form-label">Firma Telefon<?= $alanBilgi('firma_telefon') ?></label>
+                                <input type="text" class="form-control" id="firma_telefon" name="firma_telefon" maxlength="20">
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_internet_sitesi" class="form-label">İnternet Sitesi<?= $alanBilgi('firma_internet_sitesi') ?></label>
+                                <input type="text" class="form-control" id="firma_internet_sitesi" name="firma_internet_sitesi" maxlength="255" placeholder="https://">
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_email" class="form-label">Firma E-posta<?= $alanBilgi('firma_email') ?></label>
+                                <input type="email" class="form-control" id="firma_email" name="firma_email" maxlength="255">
+                            </div>
+
+                            <div class="col-md-6">
+                                <label for="firma_kep_adresi" class="form-label">KEP Adresi<?= $alanBilgi('firma_kep_adresi') ?></label>
+                                <input type="email" class="form-control" id="firma_kep_adresi" name="firma_kep_adresi" maxlength="255" placeholder="Varsa">
+                            </div>
+
                             <div class="col-md-6">
                                 <label for="firma_basvuru_formu_linki" class="form-label">İlgili Kişi Başvuru Formu Linki<?= $alanBilgi('firma_basvuru_formu_linki') ?></label>
                                 <input type="text" class="form-control" id="firma_basvuru_formu_linki" name="firma_basvuru_formu_linki" maxlength="500" placeholder="https://">
                             </div>
 
-                            <div class="col-md-6">
-                                <label for="firma_yetkili_ad_soyad" class="form-label">Yetkili İsim Soyisim<?= $alanBilgi('firma_yetkili_ad_soyad') ?></label>
-                                <input type="text" class="form-control" id="firma_yetkili_ad_soyad" name="firma_yetkili_ad_soyad" maxlength="150">
+                            <?php if ($yetkiliBolumu): ?>
+                            <div class="col-md-12" id="yetkiliBolumu">
+                                <div class="border rounded p-3">
+                                    <input type="hidden" name="yetkili_bolumu" value="1">
+                                    <div class="d-flex justify-content-between align-items-center mb-2">
+                                        <h6 class="mb-0"><i class="bi bi-person-badge"></i> Yetkili Personel</h6>
+                                        <?php if ($yetkiliYetki['ekle']): ?>
+                                        <button type="button" class="btn btn-sm btn-outline-primary" id="btnYetkiliEkle"><i class="bi bi-person-plus"></i> Yetkili Ekle</button>
+                                        <?php endif; ?>
+                                    </div>
+                                    <div class="small text-warning-emphasis mb-2 d-none" id="yetkiliUyari"></div>
+                                    <div id="yetkiliSatirlari"></div>
+                                    <div class="form-text">Yetki devrinde eski yetkiliyi pasife alıp yenisini ekleyin. Yeni hesabın giriş bilgisi gönderilmez, Personel Yönetimi'nden iletilir.</div>
+                                </div>
                             </div>
-
-                            <div class="col-md-6">
-                                <label for="firma_irtibat_kisisi" class="form-label">İrtibat Kişisi<?= $alanBilgi('firma_irtibat_kisisi') ?></label>
-                                <input type="text" class="form-control" id="firma_irtibat_kisisi" name="firma_irtibat_kisisi" maxlength="150">
-                            </div>
+                            <?php endif; ?>
 
                             <div class="col-md-6">
                                 <label for="firma_max_alt_firma_sayisi" class="form-label">Maksimum Alt Firma Sayısı</label>
@@ -1392,6 +1518,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         let currentfilters = {};
 
+        // Tablo araması: DataTables'ın kendi araması i/İ ve ı/I harflerini eşleştirmediği için Türkçe harfler sadeleştirilir
+        const HARF_KARSILIK = { 'ı': 'i', 'ş': 's', 'ğ': 'g', 'ü': 'u', 'ö': 'o', 'ç': 'c' };
+        const aramaSade = m => String(m ?? '').toLocaleLowerCase('tr').normalize('NFC').replace(/[ışğüöç]/g, h => HARF_KARSILIK[h]);
+        let aramaKelimeleri = [];
+
+        $.fn.dataTable.ext.search.push(function(settings, data, dataIndex, rowData) {
+            if (settings.nTable.id !== 'firmaTable' || !aramaKelimeleri.length) return true;
+            const metin = aramaSade(data.join(' ')) + ' ' + rowData.aramaMetni;
+            return aramaKelimeleri.every(k => metin.includes(k));
+        });
+
+        function aramaKur() {
+            // Hazır arama kapatılır, yoksa Türkçe harfli kayıtları yine eler
+            $('#firmaTable').off('search.dt.DT');
+            $('#firmaTable_filter input').off('.DT').attr('placeholder', 'Firma, personel, kullanıcı adı...').on('input', function() {
+                aramaKelimeleri = aramaSade(this.value).split(/\s+/).filter(Boolean);
+                dataTable.draw();
+            });
+        }
+
         $(document).ready(function() {
             firmaModal = new bootstrap.Modal(document.getElementById('firmaModal'));
 
@@ -1399,6 +1545,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 language: {
                     url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json'
                 },
+                initComplete: aramaKur,
                 order: [[0, 'asc']],
                 columnDefs: [
                     // Belgeler ve İşlemler sıralanmaz; Aktivasyon kolonu varsa numaralar bir kayar
@@ -1434,6 +1581,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 language: { noResults: () => 'Sonuç bulunamadı' }
             });
 
+            $('#firma_adres_ilce_id').select2({
+                theme: 'bootstrap-5',
+                width: '100%',
+                dropdownParent: $('#firmaModal'),
+                placeholder: 'İlçe seçin',
+                allowClear: true,
+                language: { noResults: () => $('#firma_il_id').val() ? 'Sonuç bulunamadı' : 'Önce il seçin' }
+            });
+            $('#firma_il_id').on('change', ilceleriGetir);
+            $('#btnFirmaKonumSec').on('click', () => konumSecAc({
+                pencere: '#firmaModal', modal: firmaModal, kod: '#firma_adres_adres_kodu', posta: '#firma_adres_posta_kodu',
+                adres: () => {
+                    const al = alan => $('#firma_adres_' + alan).val().trim();
+                    const secili = id => $(id).val() ? $(id + ' option:selected').text().trim() : '';
+                    return [(al('cadde_sokak') + ' ' + al('dis_kapi_no')).trim(), al('mahalle'), secili('#firma_adres_ilce_id'), secili('#firma_il_id')];
+                }
+            }));
+
             $('#firma_tur_id, #sms_operator_id').select2({
                 theme: 'bootstrap-5',
                 width: '100%',
@@ -1444,6 +1609,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             });
 
             $('#btnPanelBul').on('click', panelBul);
+            $('#btnYetkiliEkle').on('click', () => { yetkiliSatirEkle({}, null); yetkiliDurumGoster(); });
+            $('#yetkiliSatirlari').on('change', '.yetkili-durum, .yetkili-imza', yetkiliDurumGoster)
+                .on('click', '.yetkili-kaldir', function() { $(this).closest('.yetkili-satir').remove(); yetkiliDurumGoster(); });
             $('#firma_pasif_tarihi').on('input change', iptalDilekcesiGoster);
 
             // Firma alanlarının kullanıldığı yerler
@@ -1694,6 +1862,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 satir.push(durumBadge, islemler);
+                // Tabloda görünmeyen veya kısaltılan ama aranabilen bilgiler
+                satir.aramaMetni = aramaSade([firma.firma_ticari_unvan, firma.firma_vkn_tc, firma.firma_email, firma.firma_telefon, firma.arama_ek].filter(Boolean).join(' | '));
                 dataTable.row.add(satir);
             });
 
@@ -1713,6 +1883,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('firma_durum').checked = true;
             $('#firma_ust_firma_id').val('').trigger('change.select2');
             $('#firma_il_id, #firma_tur_id, #sms_operator_id').val('').trigger('change.select2');
+            ilceDoldur([], '');
+            yetkilileriGoster([], null);
             $('#smsBolumu').removeClass('d-none').prop('disabled', false);
             document.getElementById('firmaModalLabel').textContent = 'Yeni Firma Ekle';
             panelAcilis++;
@@ -1731,7 +1903,145 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!goster) $('#iptal_dilekcesi').val('');
         }
 
-        // Boş alanları operatör panelinden doldurur; Kaydet'e basılmadan kayıt yazılmaz
+        // ---- Yetkili personel: departman kodu "yetkili" olan hesaplar ----
+        const YETKILI_ALANLARI = <?= json_encode(FirmaYetkili::ALANLAR, JSON_UNESCAPED_UNICODE) ?>;
+        const YETKILI_YETKI = <?= json_encode($yetkiliYetki) ?>;
+        let yetkiliSira = 0;
+
+        // liste null: bu firmanın personeli kullanıcının kapsamında değil
+        function yetkilileriGoster(liste, imzaId) {
+            $('#yetkiliBolumu').toggleClass('d-none', liste === null).find('input').prop('disabled', liste === null);
+            $('#yetkiliSatirlari').empty();
+            (liste || []).forEach(y => yetkiliSatirEkle(y, imzaId));
+            yetkiliDurumGoster();
+        }
+
+        function yetkiliSatirEkle(y, imzaId) {
+            const anahtar = y.id ? 'm' + y.id : 'y' + (++yetkiliSira);
+            const ad = alan => `yetkili[${anahtar}][${alan}]`;
+            const $satir = $('<div class="yetkili-satir border-top pt-2 mb-2">');
+            const $ust = $('<div class="d-flex flex-wrap align-items-center gap-3 mb-2">').append(
+                `<div class="form-check form-switch mb-0 yetkili-imza-alani"><input class="form-check-input yetkili-imza" type="radio" role="switch" id="imza_${anahtar}" name="yetkili_imza" value="${anahtar}">` +
+                `<label class="form-check-label" for="imza_${anahtar}">İmza yetkilisi</label></div>`);
+            if (y.id) {
+                $satir.append(`<input type="hidden" name="${ad('id')}" value="${Number(y.id)}">`, `<input type="hidden" name="${ad('durum')}" value="0">`);
+                $ust.append(`<div class="form-check form-switch mb-0"><input class="form-check-input yetkili-durum" type="checkbox" role="switch" id="durum_${anahtar}" name="${ad('durum')}" value="1">` +
+                    `<label class="form-check-label" for="durum_${anahtar}">Aktif</label></div>`, '<span class="badge text-bg-secondary yetkili-eski">Eski yetkili</span>');
+                $ust.find('.yetkili-durum').prop('checked', Number(y.durum) === 1);
+            } else {
+                $ust.append('<span class="badge text-bg-info">Yeni hesap</span>', '<button type="button" class="btn btn-sm btn-outline-secondary yetkili-kaldir ms-auto"><i class="bi bi-x"></i> Kaldır</button>');
+            }
+            const $alanlar = $('<div class="row g-2">');
+            Object.entries(YETKILI_ALANLARI).forEach(([alan, [, etiket, uzunluk, genislik, tip]]) => {
+                $alanlar.append($(`<div class="col-md-${genislik}">`).append(
+                    `<label class="form-label mb-1" for="${alan}_${anahtar}">${etiket}</label>`,
+                    $(`<input type="${tip}" class="form-control form-control-sm yetkili-alan" data-alan="${alan}" id="${alan}_${anahtar}" name="${ad(alan)}" maxlength="${uzunluk}" autocomplete="off">`).val(y[alan] || '')));
+            });
+            $satir.append($ust, $alanlar).appendTo('#yetkiliSatirlari');
+            $ust.find('.yetkili-imza').prop('checked', !!y.id && Number(imzaId) === Number(y.id));
+            if (y.id && !YETKILI_YETKI.duzenle) $satir.find('input').prop('disabled', true);
+        }
+
+        // İmza yetkilisi yalnız birden fazla aktif yetkili varken seçilir
+        function yetkiliDurumGoster() {
+            const $satirlar = $('.yetkili-satir');
+            const aktifMi = el => { const $d = $(el).find('.yetkili-durum'); return !$d.length || $d.prop('checked'); };
+            const aktifSayisi = $satirlar.filter((i, el) => aktifMi(el)).length;
+            $satirlar.each(function() {
+                const aktif = aktifMi(this);
+                $(this).toggleClass('opacity-50', !aktif).find('.yetkili-eski').toggleClass('d-none', aktif);
+                $(this).find('.yetkili-imza-alani').toggleClass('d-none', !aktif || aktifSayisi < 2);
+                if (!aktif) $(this).find('.yetkili-imza').prop('checked', false);
+                $(this).find('.yetkili-alan').prop('readonly', !aktif);
+            });
+            const uyari = !aktifSayisi && $('#firma_id').val() ? 'Aktif yetkili yok, yeni yetkili ekleyin.'
+                : (aktifSayisi > 1 && !$('.yetkili-imza:checked').length ? 'Birden fazla aktif yetkili var, imza yetkilisini seçin.' : '');
+            $('#yetkiliUyari').text(uyari).toggleClass('d-none', !uyari);
+        }
+
+        // Paneldeki yetkiliyi aynı kişinin satırına işler; kişi bizde yoksa bilgiler karıştırılmaz, karar kullanıcıya bırakılır.
+        // Dönüş: { dolan, not }
+        function panelYetkilisi(k, farklar, isaretle, sade) {
+            const panelAdi = k ? `${k.ad} ${k.soyad}`.trim() : '';
+            if (!panelAdi) return { dolan: 0, not: '' };
+            const alanEl = (satir, alan) => $(satir).find(`[data-alan="${alan}"]`);
+            const al = (satir, alan) => String(alanEl(satir, alan).val() || '').trim();
+            const adi = satir => `${al(satir, 'ad')} ${al(satir, 'soyad')}`.trim();
+            const yaz = (satir, alan, deger) => { alanEl(satir, alan).val(deger).trigger('change'); if (deger) isaretle(alanEl(satir, alan).attr('id')); };
+            const goster = (alan, d) => alan === 'dogum' ? d.split('-').reverse().join('.') : d;
+            const alanlar = Object.keys(YETKILI_ALANLARI).filter(alan => k[alan]);
+            const ayni = satirlar => {
+                const tc = satirlar.filter(s => k.tc && al(s, 'tc') === k.tc);
+                return tc.length ? tc : satirlar.filter(s => sade('', adi(s)) === sade('', panelAdi));
+            };
+
+            const dolu = $('.yetkili-satir').get().filter(adi);
+            const aktifMi = s => { const $d = $(s).find('.yetkili-durum'); return !$d.length || $d.prop('checked'); };
+            const aktifler = dolu.filter(aktifMi);
+            let bulunan = ayni(aktifler);
+            if (bulunan.length > 1) bulunan = bulunan.filter(s => $(s).find('.yetkili-imza').prop('checked'));
+            if (bulunan.length === 1) {
+                const satir = bulunan[0];
+                if (alanEl(satir, 'ad').prop('disabled')) return { dolan: 0, not: '' };
+                let dolan = 0;
+                alanlar.forEach(alan => {
+                    const biz = al(satir, alan), tur = alan === 'telefon' ? 'firma_telefon' : '';
+                    if (biz === '') {
+                        yaz(satir, alan, k[alan]);
+                        dolan++;
+                    } else if (sade(tur, biz) !== sade(tur, k[alan])) {
+                        farklar.push({ etiket: `Yetkili ${YETKILI_ALANLARI[alan][1]}`, biz: goster(alan, biz), panel: goster(alan, k[alan]), al: () => yaz(satir, alan, k[alan]) });
+                    }
+                });
+                return { dolan, not: '' };
+            }
+            if (ayni(aktifler).length > 1) return { dolan: 0, not: `${panelAdi} adıyla birden fazla aktif yetkili var; imza yetkilisini seçip yeniden arayın.` };
+            if (ayni(dolu).length) return { dolan: 0, not: `Paneldeki yetkili ${panelAdi} bizde pasif, kişi bilgileri alınmadı.` };
+
+            const ekle = () => {
+                let bos = $('.yetkili-satir').get().find(s => !$(s).find('.yetkili-durum').length && !$(s).find('.yetkili-alan').get().some(e => e.value.trim()));
+                if (!bos) {
+                    yetkiliSatirEkle({}, null);
+                    bos = $('.yetkili-satir').last();
+                }
+                alanlar.forEach(alan => yaz(bos, alan, k[alan]));
+                yetkiliDurumGoster();
+                return alanlar.length;
+            };
+            if (!aktifler.length) {
+                return YETKILI_YETKI.ekle ? { dolan: ekle(), not: 'Yeni yetkilinin e-postasını yazın, panelden alınmaz.' }
+                    : { dolan: 0, not: `Paneldeki yetkili ${panelAdi} bizde yok, personel ekleme yetkiniz olmadığı için eklenmedi.` };
+            }
+            const dugmeler = [];
+            if (YETKILI_YETKI.ekle) dugmeler.push(['Yeni yetkili ekle', ekle]);
+            // Hesap başka kişiye dönüştüğü için eski kişinin kimlik bilgileri de temizlenir
+            if (aktifler.length === 1 && !alanEl(aktifler[0], 'ad').prop('disabled')) {
+                dugmeler.push(['Bu hesaba yaz', () => {
+                    ['ad', 'soyad', 'tc', 'seri', 'dogum', 'baba', 'ana'].forEach(alan => yaz(aktifler[0], alan, k[alan] || ''));
+                    if (k.telefon) yaz(aktifler[0], 'telefon', k.telefon);
+                }]);
+            }
+            farklar.push({ etiket: 'Yetkili', biz: aktifler.map(adi).join(', '), panel: panelAdi, dugmeler });
+            return { dolan: 0, not: '' };
+        }
+
+        function ilceDoldur(ilceler, secili) {
+            $('#firma_adres_ilce_id').empty().append(new Option('', ''), ilceler.map(i => new Option(i.ilce_adi, i.ilce_id)))
+                .val(secili || '').trigger('change.select2');
+        }
+
+        function ilceleriGetir() {
+            const ilId = $('#firma_il_id').val();
+            ilceDoldur([], '');
+            if (!ilId) return;
+            $.post('', { action: 'ilceler', il_id: ilId }, r => {
+                // Beklerken il değiştiyse geç gelen liste kullanılmaz
+                if (r.success && $('#firma_il_id').val() === ilId) ilceDoldur(r.data, '');
+            }, 'json').fail(() => showToast('İlçeler yüklenemedi', 'error'));
+        }
+
+        // Operatör panelindeki bilgilerle karşılaştırır: boş alanı doldurur, farklı olanı seçime bırakır.
+        // Kaydet'e basılmadan kayıt yazılmaz
         const PANEL_BUL_METNI = '<i class="bi bi-search"></i> Eksikleri Panelden Bul';
         let panelAcilis = 0;   // pencere başka firmayla açılırsa geç gelen yanıt uygulanmaz
 
@@ -1749,17 +2059,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         return;
                     }
                     const p = data.data;
+                    const farklar = [];
                     let dolan = 0;
-                    Object.entries(p.alanlar).forEach(([alan, deger]) => {
-                        const $el = $('#' + alan);
-                        if (!deger || String($el.val() || '').trim() !== '') return;
-                        $el.val(deger).trigger('change');
-                        $(`label[for="${alan}"]`).append(' <span class="badge text-bg-success panelden">Panelden</span>');
-                        dolan++;
+                    $('#firmaForm .panelden').remove();
+                    const isaretle = alan => $(`label[for="${alan}"]`).append(' <span class="badge text-bg-success panelden">Panelden</span>');
+                    const etiketAl = alan => $(`label[for="${alan}"]`).contents().first().text().trim();
+                    const sade = (alan, d) => alan === 'firma_telefon' ? d.replace(/\D/g, '').slice(-10) : d.toLocaleUpperCase('tr').replace(/\s+/g, ' ').trim();
+
+                    // İl ve ilçe birlikte değerlendirilir
+                    const { firma_il_id: ilId, firma_adres_ilce_id: ilceId, ...digerleri } = p.alanlar;
+                    if (ilId) {
+                        const bizIl = $('#firma_il_id').val() || '', bizIlce = $('#firma_adres_ilce_id').val() || '';
+                        const ilAyni = bizIl === String(ilId);
+                        const al = () => {
+                            $('#firma_il_id').val(ilId).trigger('change.select2');
+                            ilceDoldur(p.ilceler, ilceId);
+                            isaretle('firma_il_id');
+                            if (ilceId) isaretle('firma_adres_ilce_id');
+                        };
+                        if (!bizIl || (ilAyni && !bizIlce && ilceId)) {
+                            al();
+                            dolan++;
+                        } else if (!ilAyni || (ilceId && bizIlce !== String(ilceId))) {
+                            farklar.push({ etiket: 'İl / İlçe', al,
+                                biz: [bizIlce && $('#firma_adres_ilce_id option:selected').text(), $('#firma_il_id option:selected').text().trim()].filter(Boolean).join(' / '),
+                                panel: [p.ilce_adi, p.il_adi].filter(Boolean).join(' / ') });
+                        }
+                    }
+                    Object.entries(digerleri).forEach(([alan, deger]) => {
+                        const $el = $('#' + alan), biz = String($el.val() || '').trim();
+                        if (!deger) return;
+                        const al = () => { $el.val(deger).trigger('change'); isaretle(alan); };
+                        if (biz === '') {
+                            al();
+                            dolan++;
+                        } else if (sade(alan, biz) !== sade(alan, deger)) {
+                            farklar.push({ etiket: etiketAl(alan), biz, panel: deger, al });
+                        }
                     });
+                    const yetkili = panelYetkilisi(p.yetkili, farklar, isaretle, sade);
+                    dolan += yetkili.dolan;
                     $('#panelBulSonuc').html(`<i class="bi bi-check-circle text-success"></i> <b>${escapeHtml(p.kullanici_adi)}</b> → ${escapeHtml(p.unvan || '-')}: `
                         + (dolan ? `${dolan} alan dolduruldu, kontrol edip kaydedin.` : 'doldurulacak boş alan yok.')
-                        + (p.vkn_firma && !$('#firma_vkn_tc').val() ? `<div class="text-warning"><i class="bi bi-exclamation-triangle"></i> VKN/TC doldurulmadı, ${escapeHtml(p.vkn_firma)} firmasında kayıtlı.</div>` : ''));
+                        + (p.vkn_firma && !$('#firma_vkn_tc').val() ? `<div class="text-warning"><i class="bi bi-exclamation-triangle"></i> VKN/TC doldurulmadı, ${escapeHtml(p.vkn_firma)} firmasında kayıtlı.</div>` : '')
+                        + (yetkili.not ? `<div class="text-warning-emphasis"><i class="bi bi-info-circle"></i> ${escapeHtml(yetkili.not)}</div>` : ''));
+                    if (farklar.length) {
+                        $('#panelBulSonuc').append('<div class="mt-2 fw-semibold">Paneldeki bilgi farklı:</div>', $('<div class="table-responsive">').append(
+                            $('<table class="table table-sm table-bordered align-middle mb-0">').append('<thead><tr><th>Alan</th><th>Bizde</th><th>Panelde</th><th></th></tr></thead>',
+                                $('<tbody>').append(farklar.map(f => $('<tr>').append($('<td>').text(f.etiket), $('<td>').text(f.biz), $('<td>').text(f.panel),
+                                    $('<td class="text-end text-nowrap">').append((f.dugmeler || [['Paneldekini al', f.al]]).map(([metin, islem]) =>
+                                        $('<button type="button" class="btn btn-sm btn-outline-primary ms-1">').text(metin).on('click', function() {
+                                            islem();
+                                            $(this).parent().html('<span class="text-success"><i class="bi bi-check-circle"></i> Alındı</span>');
+                                        })))))))));
+                    }
                 },
                 error: function() {
                     if (acilis === panelAcilis) showToast('Panelde arama sırasında hata oluştu', 'error');
@@ -1772,6 +2125,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         function yeniFirma() {
             resetForm();
+            if (YETKILI_YETKI.ekle) yetkiliSatirEkle({}, null);
+            yetkiliDurumGoster();
             loadUstFirmalar(0, '', function() {
                 firmaModal.show();
             });
@@ -1827,11 +2182,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         document.getElementById('firma_email').value = firma.firma_email || '';
                         document.getElementById('firma_kep_adresi').value = firma.firma_kep_adresi || '';
                         $('#firma_il_id').val(firma.firma_il_id || '').trigger('change.select2');
+                        ilceDoldur(firma.ilceler, firma.firma_adres_ilce_id);
+                        yetkilileriGoster(firma.yetkililer, firma.firma_yetkili_kullanici_id);
+                        $('.firma-adres-alan').each(function() { this.value = firma[this.name] || ''; });
                         $('#firma_tur_id').val(firma.firma_tur_id || '').trigger('change.select2');
                         $('#smsBolumu').toggleClass('d-none', firma.sms_hesap_var).prop('disabled', firma.sms_hesap_var);
                         document.getElementById('firma_basvuru_formu_linki').value = firma.firma_basvuru_formu_linki || '';
-                        document.getElementById('firma_yetkili_ad_soyad').value = firma.firma_yetkili_ad_soyad || '';
-                        document.getElementById('firma_irtibat_kisisi').value = firma.firma_irtibat_kisisi || '';
                         document.getElementById('firma_max_alt_firma_sayisi').value = firma.firma_max_alt_firma_sayisi ?? 0;
                         document.getElementById('firma_max_kullanici_sayisi').value = firma.firma_max_kullanici_sayisi ?? 0;
                         document.getElementById('firma_durum').checked = firma.firma_durum == 1;

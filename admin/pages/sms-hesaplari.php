@@ -702,11 +702,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $id = (int)($_POST['sms_hesap_id'] ?? 0);
                 $hesap = $db->fetchOne("
                     SELECT h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, h.sms_hesap_firma_id,
-                           f.*, i.il_adi, t.firma_tur_kod
+                           f.*, i.il_adi, t.firma_tur_kod, c.ilce_adi,
+                           fa.firma_adres_mahalle, fa.firma_adres_cadde_sokak, fa.firma_adres_dis_kapi_no,
+                           fa.firma_adres_ic_kapi_no, fa.firma_adres_posta_kodu, fa.firma_adres_adres_kodu
                     FROM SmsHesaplari h
                     INNER JOIN Firmalar f ON h.sms_hesap_firma_id = f.firma_id
                     LEFT JOIN dbo.tanim_Iller i ON f.firma_il_id = i.il_id
                     LEFT JOIN dbo.tanim_FirmaTurleri t ON f.firma_tur_id = t.firma_tur_id
+                    LEFT JOIN dbo.Firma_Adresleri fa ON f.firma_id = fa.firma_id
+                    LEFT JOIN dbo.tanim_Ilceler c ON fa.firma_adres_ilce_id = c.ilce_id
                     WHERE h.sms_hesap_id = ?
                 ", [$id]);
                 $panel = $hesap ? SmsPanel::getir($hesap['sms_hesap_operator_id']) : null;

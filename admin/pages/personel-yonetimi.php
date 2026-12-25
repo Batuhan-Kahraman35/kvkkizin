@@ -597,7 +597,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             // kullaniciyi sil
-            $db->delete('kullanicilar', ['kullanici_id' => $id]);
+            // Firmada imza yetkilisi seçiliyse seçim de kaldırılır
+            $conn = $db->getConnection();
+            if (!sqlsrv_begin_transaction($conn)) {
+                throw new Exception('İşlem başlatılamadı');
+            }
+            try {
+                $db->update('dbo.Firmalar', ['firma_yetkili_kullanici_id' => null], ['firma_yetkili_kullanici_id' => $id]);
+                $db->delete('kullanicilar', ['kullanici_id' => $id]);
+                if (!sqlsrv_commit($conn)) {
+                    throw new Exception('İşlem tamamlanamadı');
+                }
+            } catch (Throwable $e) {
+                sqlsrv_rollback($conn);
+                throw $e;
+            }
             echo json_encode(['success' => true, 'message' => 'kullanici kalici olarak silindi']);
             exit;
         }

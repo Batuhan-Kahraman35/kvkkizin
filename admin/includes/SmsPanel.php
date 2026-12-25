@@ -10,6 +10,8 @@
 require_once __DIR__ . '/../../includes/Sifreleme.php';
 require_once __DIR__ . '/TelefonHelper.php';
 require_once __DIR__ . '/EvrakSetServis.php';
+require_once __DIR__ . '/FirmaAdres.php';
+require_once __DIR__ . '/FirmaYetkili.php';
 
 class SmsPanel {
 
@@ -378,12 +380,29 @@ class SmsPanel {
             'unvan'           => $al($s['businessTitle'] ?? null, $h['title'] ?? null),
             'adres'           => $al($s['address'] ?? null),
             'il'              => $al($s['businessCity'] ?? null, $s['addressCity'] ?? null),
+            'ilce'            => $al($s['businessTown'] ?? null),
+            'adres_parcalari' => [
+                'firma_adres_mahalle'     => $al($s['businessNeighborhood'] ?? null),
+                'firma_adres_cadde_sokak' => $al($s['businessStreet'] ?? null),
+                'firma_adres_dis_kapi_no' => $al($s['businessOutdoorNr'] ?? null),
+                'firma_adres_ic_kapi_no'  => $al($s['businessIndoorNr'] ?? null),
+                'firma_adres_posta_kodu'  => $al($s['businessZipcode'] ?? null),
+                'firma_adres_adres_kodu'  => $al($s['businessAddressCode'] ?? null),
+            ],
             'telefon'         => $al($s['phone1'] ?? null, $h['gsm'] ?? null),
             'email'           => $al($s['email'] ?? null, $h['email'] ?? null),
             'vergi_no'        => $al($s['taxNr'] ?? null),
             'yetkili_ad'      => trim($al($s['authorizedPersonFirstName'] ?? null) . ' ' . $al($s['authorizedPersonLastName'] ?? null)),
             'yetkili_tc'      => $al($s['authorizedPersonIdentityNr'] ?? null),
             'yetkili_telefon' => $al($s['authorizedPersonPhone'] ?? null),
+            'yetkili'         => [
+                'ad'    => $al($s['authorizedPersonFirstName'] ?? null),
+                'soyad' => $al($s['authorizedPersonLastName'] ?? null),
+                'seri'  => $al($s['identitySerialNr'] ?? null),
+                'dogum' => substr($al($s['birthDate'] ?? null), 0, 10),
+                'baba'  => $al($s['fatherName'] ?? null),
+                'ana'   => $al($s['motherName'] ?? null),
+            ],
         ]];
     }
 
@@ -399,15 +418,33 @@ class SmsPanel {
         $p = $sonuc['firma'];
         $db = Database::getInstance();
 
-        $ilId = null;
+        $ilId = $ilAdi = null;
         $il = self::adNormal($p['il']);
         foreach ($il !== '' ? EvrakSetServis::iller($db) : [] as $i) {
             $ad = self::adNormal($i['il_adi']);
             // Tanımda kısa yazılan iller de eşleşir (AFYON / AFYONKARAHİSAR)
             if ($ad === $il || (mb_strlen($ad) >= 5 && mb_strpos($il, $ad) === 0)) {
                 $ilId = (int)$i['il_id'];
+                $ilAdi = $i['il_adi'];
                 break;
             }
+        }
+        $ilce = null;
+        foreach ($ilId && $p['ilce'] !== '' ? FirmaAdres::ilceler($db, $ilId) : [] as $i) {
+            if (self::adNormal($i['ilce_adi']) === self::adNormal($p['ilce'])) {
+                $ilce = $i;
+                break;
+            }
+        }
+        $parcalar = ['firma_adres_ilce_id' => $ilce ? (int)$ilce['ilce_id'] : null];
+        foreach (FirmaAdres::ALANLAR as $kolon => [, $uzunluk]) {
+            $parcalar[$kolon] = mb_substr($p['adres_parcalari'][$kolon], 0, $uzunluk);
+        }
+        if (!preg_match(FirmaAdres::POSTA_KODU_DESENI, $parcalar['firma_adres_posta_kodu'])) {
+            $parcalar['firma_adres_posta_kodu'] = '';
+        }
+        if (!preg_match(FirmaAdres::ADRES_KODU_DESENI, $parcalar['firma_adres_adres_kodu'])) {
+            $parcalar['firma_adres_adres_kodu'] = '';
         }
 
         $tc = preg_match('/^[1-9]\d{10}$/', $p['yetkili_tc']) ? $p['yetkili_tc'] : '';
@@ -419,17 +456,31 @@ class SmsPanel {
         // Firma telefonu sabit hat da olabilir; başında 0 ile 11 hane yazılır
         $telefon = substr(preg_replace('/\D/', '', $p['telefon']), -10);
 
+        // Panele gönderirken yetkili telefonuna firma telefonu yazılır; aynıysa kişinin numarası sayılmaz
+        $yetkiliTelefon = telefonNormalizeEtGuvenli($p['yetkili_telefon']) ?: '';
+        $yetkili = ['tc' => $tc, 'telefon' => substr($yetkiliTelefon, -10) !== $telefon ? $yetkiliTelefon : ''];
+        foreach ($p['yetkili'] as $alan => $deger) {
+            $yetkili[$alan] = mb_substr($deger, 0, FirmaYetkili::ALANLAR[$alan][2]);
+        }
+        if (!FirmaYetkili::dogumGecerli($yetkili['dogum'])) {
+            $yetkili['dogum'] = '';
+        }
+
         return ['success' => true, 'message' => '', 'kart' => [
             'unvan'           => $p['unvan'],
             'adres'           => $p['adres'],
             'il_id'           => $ilId,
+            'il_adi'          => $ilAdi,
+            'ilce_adi'        => $ilce['ilce_adi'] ?? null,
+            'adres_parcalari' => $parcalar,
             'telefon'         => preg_match('/^[2-5]\d{9}$/', $telefon) ? '0' . $telefon : '',
             'email'           => filter_var($p['email'], FILTER_VALIDATE_EMAIL) ? mb_strtolower($p['email']) : '',
             'vkn'             => $vkn,
             'vkn_firma'       => $vknFirma ? trim($vknFirma['firma_adi']) : null,
             'yetkili_ad'      => $p['yetkili_ad'],
             'yetkili_tc'      => $tc,
-            'yetkili_telefon' => telefonNormalizeEtGuvenli($p['yetkili_telefon']) ?: '',
+            'yetkili_telefon' => $yetkiliTelefon,
+            'yetkili'         => $yetkili,
         ]];
     }
 

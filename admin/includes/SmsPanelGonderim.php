@@ -2,12 +2,13 @@
 /**
  * SMS aktivasyonunda sözleşme bilgilerini ve evrakları operatör paneline gönderme
  *
- * Kimlik bilgileri kvkkizin'e kaydedilmez, doğrudan panele iletilir.
+ * Boş alanlar firma kartından ve firmanın imza yetkilisinden (FirmaYetkili) önerilir; pencerede yazılanlar yalnız panele gider.
  * Zorunlu alanlar ve uzunluklar panelin kendi sözleşme formundan alınmıştır.
  */
 
 require_once __DIR__ . '/SmsPanel.php';
 require_once __DIR__ . '/BelgeHelper.php';
+require_once __DIR__ . '/FirmaYetkili.php';
 
 class SmsPanelGonderim {
 
@@ -58,7 +59,7 @@ class SmsPanelGonderim {
     /**
      * Pencerede gösterilecek veriler: panelde dolu olan panelden, boş olan kvkkizin'den. Yalnız okuma yapar.
      *
-     * @param array $firma Firmalar satırı + il_adi, firma_tur_kod
+     * @param array $firma Firmalar satırı + il_adi, ilce_adi, firma_tur_kod ve Firma_Adresleri alanları
      */
     public static function hazirla($db, $panel, $kullaniciAdi, $firma) {
         $okunan = SmsPanel::sozlesmeOku($panel, $kullaniciAdi);
@@ -72,9 +73,29 @@ class SmsPanelGonderim {
 
         $evraklar = self::evraklar($db, $firma['firma_id']);
         $s = $okunan['sozlesme'];
-        $oneri = self::oneriler($firma, array_keys($ilceler));
+        $yetkililer = FirmaYetkili::liste($db, $firma['firma_id']);
+        $imza = FirmaYetkili::imza($yetkililer, $firma['firma_yetkili_kullanici_id']);
+        $oneri = self::oneriler($firma, $ilceler, $imza);
         $degerler = [];
         $panelden = [];
+        // Panelde başka il veya ilçe kayıtlıysa karttaki adres önerilmez, iki adres karışmasın
+        foreach (['businessCity', 'businessTown'] as $alan) {
+            $deger = trim((string)($s[$alan] ?? ''));
+            if ($deger !== '' && $deger !== $oneri[$alan]) {
+                $oneri = array_diff_key($oneri, array_filter(self::ALANLAR, fn($t) => $t[1] === 'Adres'));
+                break;
+            }
+        }
+        // Panelde başka biri kayıtlıysa imza yetkilisinin bilgileri önerilmez, iki kişi karışmasın
+        $yetkiliUyari = '';
+        if (!$imza) {
+            $yetkiliUyari = array_filter($yetkililer, fn($y) => (int)$y['durum'] === 1)
+                ? 'Birden fazla aktif yetkili var, Firma Düzenle\'den imza yetkilisini seçin.'
+                : 'Firmada aktif yetkili personel yok, Firma Düzenle\'den ekleyin.';
+        } elseif (!self::ayniKisi($s, $imza)) {
+            $oneri = array_diff_key($oneri, array_filter(self::ALANLAR, fn($t) => $t[1] === 'Yetkili'));
+            $yetkiliUyari = "Paneldeki yetkili, imza yetkilisinden ({$imza['ad']} {$imza['soyad']}) farklı; yetkili bilgileri bizden doldurulmadı.";
+        }
         foreach (self::ALANLAR as $alan => $tanim) {
             $deger = is_scalar($s[$alan] ?? null) ? trim((string)$s[$alan]) : '';
             if ($alan === 'birthDate') {
@@ -93,24 +114,47 @@ class SmsPanelGonderim {
             'panelden'      => $panelden,
             'ilceler'       => $ilceler,
             'evraklar'      => $evraklar,
+            'yetkili_uyari' => $yetkiliUyari,
             'sozlesme_var'  => self::sozlesmeVar($evraklar),
         ]];
     }
 
+    /** Paneldeki yetkili ile imza yetkilisi aynı kişi mi; TC iki tarafta da varsa o belirler, panelde boş olan ad sorun sayılmaz */
+    private static function ayniKisi($s, $imza) {
+        $tc = trim((string)($s['authorizedPersonIdentityNr'] ?? ''));
+        if ($tc !== '' && (string)$imza['tc'] !== '') {
+            return $tc === $imza['tc'];
+        }
+        foreach (['authorizedPersonFirstName' => 'ad', 'authorizedPersonLastName' => 'soyad'] as $alan => $bizde) {
+            $deger = SmsPanel::adNormal($s[$alan] ?? '');
+            if ($deger !== '' && $deger !== SmsPanel::adNormal($imza[$bizde])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Panelde boş olan alanlar için kvkkizin'deki karşılıklar
+     *
+     * @param array|null $imza İmza yetkilisi (FirmaYetkili::liste satırı)
      */
-    private static function oneriler($firma, $iller) {
-        $adlar = preg_split('/\s+/u', trim((string)$firma['firma_yetkili_ad_soyad']), -1, PREG_SPLIT_NO_EMPTY);
-        $soyad = count($adlar) > 1 ? array_pop($adlar) : '';
+    private static function oneriler($firma, $ilceler, $imza) {
         $vkn = preg_replace('/\D/', '', (string)$firma['firma_vkn_tc']);
 
         $il = '';
         $firmaIl = SmsPanel::adNormal($firma['il_adi'] ?? '');
-        foreach ($firmaIl !== '' ? $iller : [] as $i) {
+        foreach ($firmaIl !== '' ? array_keys($ilceler) : [] as $i) {
             // kvkkizin'de kısa yazılan iller de eşleşir (AFYON / AFYONKARAHİSAR)
             if ($i === $firmaIl || (mb_strlen($firmaIl) >= 5 && mb_strpos($i, $firmaIl) === 0)) {
                 $il = $i;
+                break;
+            }
+        }
+        $ilce = '';
+        foreach ($ilceler[$il] ?? [] as $i) {
+            if (SmsPanel::adNormal($i) === SmsPanel::adNormal($firma['ilce_adi'] ?? '')) {
+                $ilce = $i;
                 break;
             }
         }
@@ -122,9 +166,20 @@ class SmsPanelGonderim {
             'phone1'                     => substr(preg_replace('/\D/', '', (string)$firma['firma_telefon']), -10),
             'email'                      => (string)$firma['firma_email'],
             'businessCity'               => $il,
-            'authorizedPersonFirstName'  => implode(' ', $adlar),
-            'authorizedPersonLastName'   => $soyad,
-            'authorizedPersonIdentityNr' => strlen($vkn) === 11 ? $vkn : '',
+            'businessTown'               => $ilce,
+            'businessNeighborhood'       => (string)$firma['firma_adres_mahalle'],
+            'businessStreet'             => (string)$firma['firma_adres_cadde_sokak'],
+            'businessOutdoorNr'          => (string)$firma['firma_adres_dis_kapi_no'],
+            'businessIndoorNr'           => (string)$firma['firma_adres_ic_kapi_no'],
+            'businessZipcode'            => (string)$firma['firma_adres_posta_kodu'],
+            'businessAddressCode'        => (string)$firma['firma_adres_adres_kodu'],
+            'authorizedPersonFirstName'  => mb_substr((string)($imza['ad'] ?? ''), 0, 50),
+            'authorizedPersonLastName'   => mb_substr((string)($imza['soyad'] ?? ''), 0, 50),
+            'authorizedPersonIdentityNr' => (string)($imza['tc'] ?? '') ?: (strlen($vkn) === 11 ? $vkn : ''),
+            'identitySerialNr'           => (string)($imza['seri'] ?? ''),
+            'birthDate'                  => (string)($imza['dogum'] ?? ''),
+            'fatherName'                 => (string)($imza['baba'] ?? ''),
+            'motherName'                 => (string)($imza['ana'] ?? ''),
         ];
     }
 
