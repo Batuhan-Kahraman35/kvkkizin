@@ -17,6 +17,9 @@ class EvrakSetServis {
     // Doldurulan (docx) ve olduğu gibi eklenen (doc, pdf) şablon türleri
     const SABLON_UZANTILARI = ['docx', 'doc', 'pdf'];
 
+    /** Kurallarda seçilebilen şirket türleri (firmada kayıtlı değil, unvandan bulunur) */
+    const UNVAN_TURLERI = ['AS' => 'A.Ş.', 'LTD' => 'LTD. ŞTİ.'];
+
     /**
      * Evrak sayfasındaki modaldan düzenlenebilen firma alanları.
      * Anahtar: değişkenin kaynak alanı; kolon: Firmalar'daki yazılacak kolon.
@@ -64,7 +67,9 @@ class EvrakSetServis {
             " . ($yalnizAktif ? "WHERE s.Durum = 1" : "") . "
             ORDER BY s.evrak_sablon_sira_no, s.evrak_sablon_adi
         ");
+        $kurallar = self::sablonKurallari($db);
         foreach ($sablonlar as &$s) {
+            $s['kurallar'] = $kurallar[(int)$s['evrak_sablon_id']] ?? [];
             $yol = $s['evrak_sablon_dosya_yolu'] ? BelgeHelper::tamYol($s['evrak_sablon_dosya_yolu']) : null;
             $s['dosya_var'] = $yol !== null ? 1 : 0;
             $s['dosya_boyut'] = $yol !== null ? filesize($yol) : 0;
@@ -79,6 +84,174 @@ class EvrakSetServis {
         }
         unset($s);
         return $sablonlar;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Şablon kuralları (hangi evrak hangi firmaya önerilir)               */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * @return array [sablon_id => [['tur_id', 'tur_adi', 'sektor_id', 'sektor_adi', 'unvan'], ...]]
+     */
+    public static function sablonKurallari($db) {
+        $kurallar = [];
+        foreach ($db->fetchAll("
+            SELECT k.evrak_kural_sablon_id, k.evrak_kural_firma_tur_id, k.evrak_kural_sektor_id, k.evrak_kural_unvan_turu,
+                   t.firma_tur_adi, s.kvkk_secenek_adi
+            FROM dbo.tanim_EvrakSablonKurallari k
+            LEFT JOIN dbo.tanim_FirmaTurleri t ON t.firma_tur_id = k.evrak_kural_firma_tur_id
+            LEFT JOIN dbo.tanim_KvkkSecenekler s ON s.kvkk_secenek_id = k.evrak_kural_sektor_id
+            WHERE k.Durum = 1
+            ORDER BY k.evrak_kural_id
+        ") as $k) {
+            $kurallar[(int)$k['evrak_kural_sablon_id']][] = [
+                'tur_id'     => $k['evrak_kural_firma_tur_id'] !== null ? (int)$k['evrak_kural_firma_tur_id'] : null,
+                'tur_adi'    => $k['firma_tur_adi'],
+                'sektor_id'  => $k['evrak_kural_sektor_id'] !== null ? (int)$k['evrak_kural_sektor_id'] : null,
+                'sektor_adi' => $k['kvkk_secenek_adi'],
+                'unvan'      => $k['evrak_kural_unvan_turu'],
+            ];
+        }
+        return $kurallar;
+    }
+
+    /**
+     * Kural penceresindeki seçenekler; pasif kayıt yalnız bir kuralda kullanılıyorsa gelir
+     */
+    public static function kuralSecenekleri($db) {
+        return [
+            'turler' => $db->fetchAll("
+                SELECT firma_tur_id AS id, firma_tur_adi AS adi FROM dbo.tanim_FirmaTurleri
+                WHERE Durum = 1 OR firma_tur_id IN (SELECT evrak_kural_firma_tur_id FROM dbo.tanim_EvrakSablonKurallari WHERE evrak_kural_firma_tur_id IS NOT NULL)
+                ORDER BY firma_tur_sira_no
+            "),
+            'sektorler' => $db->fetchAll("
+                SELECT kvkk_secenek_id AS id, kvkk_secenek_adi AS adi FROM dbo.tanim_KvkkSecenekler
+                WHERE kvkk_secenek_tip = 'sektor'
+                  AND (Durum = 1 OR kvkk_secenek_id IN (SELECT evrak_kural_sektor_id FROM dbo.tanim_EvrakSablonKurallari WHERE evrak_kural_sektor_id IS NOT NULL))
+                ORDER BY kvkk_secenek_sira_no, kvkk_secenek_adi
+            "),
+            'unvanlar' => array_map(fn($k, $v) => ['id' => $k, 'adi' => $v], array_keys(self::UNVAN_TURLERI), self::UNVAN_TURLERI),
+        ];
+    }
+
+    /**
+     * Unvandan şirket türü: 'AS', 'LTD' veya anlaşılamazsa null
+     */
+    public static function unvanTuru($unvan) {
+        $u = mb_strtoupper(strtr((string)$unvan, ['i' => 'I', 'ı' => 'I', 'İ' => 'I', 'ş' => 'S', 'Ş' => 'S']), 'UTF-8');
+        if (preg_match('/\b(LTD|LIMITED)\b/u', $u)) {
+            return 'LTD';
+        }
+        return preg_match('/\bANONIM\b|\bA\s*\.?\s*S\s*\.?\s*$/u', $u) ? 'AS' : null;
+    }
+
+    /**
+     * Firmaya önerilen şablonlar. Kuralı olmayan şablon herkese önerilir; kuralda boş koşul "fark etmez",
+     * birden fazla kuraldan birinin uyması yeter.
+     *
+     * @return array ['sablonlar' => [id, ...], 'uyarilar' => [metin, ...]]
+     */
+    public static function onerilenSablonlar($db, $firmaId) {
+        $f = $db->fetchOne("
+            SELECT f.firma_adi, f.firma_ticari_unvan, f.firma_tur_id, f.firma_sektor_id
+            FROM dbo.Firmalar f WHERE f.firma_id = ?
+        ", [(int)$firmaId]);
+        $turId = $f['firma_tur_id'] !== null ? (int)$f['firma_tur_id'] : null;
+        $sektorId = $f['firma_sektor_id'] !== null ? (int)$f['firma_sektor_id'] : null;
+        $unvan = self::unvanTuru($f['firma_ticari_unvan']) ?? self::unvanTuru($f['firma_adi']);
+
+        $kurallar = self::sablonKurallari($db);
+        $onerilen = [];
+        $unvandan = [];
+        $turGerekli = $sektorGerekli = false;
+        foreach ($db->fetchAll("SELECT evrak_sablon_id, evrak_sablon_adi FROM dbo.tanim_EvrakSablonlari WHERE Durum = 1 ORDER BY evrak_sablon_sira_no") as $s) {
+            $id = (int)$s['evrak_sablon_id'];
+            $uygun = empty($kurallar[$id]);
+            $unvanBekler = false;
+            foreach ($kurallar[$id] ?? [] as $k) {
+                $turGerekli = $turGerekli || $k['tur_id'] !== null;
+                $sektorGerekli = $sektorGerekli || $k['sektor_id'] !== null;
+                if (($k['tur_id'] !== null && $k['tur_id'] !== $turId) || ($k['sektor_id'] !== null && $k['sektor_id'] !== $sektorId)) {
+                    continue;
+                }
+                if ($k['unvan'] === null || $k['unvan'] === $unvan) {
+                    $uygun = true;
+                    break;
+                }
+                $unvanBekler = $unvanBekler || $unvan === null;
+            }
+            if ($uygun) {
+                $onerilen[] = $id;
+            } elseif ($unvanBekler) {
+                $unvandan[] = $s['evrak_sablon_adi'];
+            }
+        }
+
+        $uyarilar = [];
+        if ($turId === null && $turGerekli) {
+            $uyarilar[] = 'Firma türü seçilmemiş, türe göre verilen evraklar işaretlenmedi. Firma Yönetimi\'nden seçin.';
+        }
+        if ($sektorId === null && $sektorGerekli) {
+            $uyarilar[] = 'Firmanın sektörü seçilmemiş, sektöre özel evraklar işaretlenmedi.';
+        }
+        if ($unvandan) {
+            $uyarilar[] = 'Unvandan A.Ş. mi LTD mi olduğu anlaşılmadı. Şirketse uygun olanı elle seçin: ' . implode(', ', $unvandan) . '.';
+        }
+        return ['sablonlar' => $onerilen, 'uyarilar' => $uyarilar];
+    }
+
+    /**
+     * Formdan gelen kuralları doğrular. Aynı kural bir kez alınır.
+     *
+     * @return array ['hata' => string|null, 'kurallar' => [[tur, sektor, unvan], ...]]
+     */
+    private static function kurallariCoz($db, $gelen) {
+        $secenek = self::kuralSecenekleri($db);
+        $turler = array_map('intval', array_column($secenek['turler'], 'id'));
+        $sektorler = array_map('intval', array_column($secenek['sektorler'], 'id'));
+        $kurallar = [];
+        foreach ((array)$gelen as $k) {
+            $k = (array)$k;
+            $tur = (int)($k['tur'] ?? 0) ?: null;
+            $sektor = (int)($k['sektor'] ?? 0) ?: null;
+            $unvan = (string)($k['unvan'] ?? '') ?: null;
+            if ($tur === null && $sektor === null && $unvan === null) {
+                return ['hata' => 'Boş kural var. En az bir koşul seçin veya kuralı kaldırın.', 'kurallar' => []];
+            }
+            if (($tur !== null && !in_array($tur, $turler, true)) || ($sektor !== null && !in_array($sektor, $sektorler, true))
+                || ($unvan !== null && !isset(self::UNVAN_TURLERI[$unvan]))) {
+                return ['hata' => 'Kuralda geçersiz seçim var.', 'kurallar' => []];
+            }
+            $kurallar["$tur|$sektor|$unvan"] = [$tur, $sektor, $unvan];
+        }
+        return ['hata' => null, 'kurallar' => $kurallar];
+    }
+
+    /**
+     * Şablonun kurallarını verilen listeyle eşitler (çağıran işlem başlatır)
+     */
+    private static function kurallariYaz($db, $sablonId, array $kurallar, $userId) {
+        foreach ($db->fetchAll("
+            SELECT evrak_kural_id, evrak_kural_firma_tur_id, evrak_kural_sektor_id, evrak_kural_unvan_turu
+            FROM dbo.tanim_EvrakSablonKurallari WHERE evrak_kural_sablon_id = ?
+        ", [(int)$sablonId]) as $m) {
+            $anahtar = $m['evrak_kural_firma_tur_id'] . '|' . $m['evrak_kural_sektor_id'] . '|' . $m['evrak_kural_unvan_turu'];
+            if (isset($kurallar[$anahtar])) {
+                unset($kurallar[$anahtar]);
+            } elseif (!$db->execute("DELETE FROM dbo.tanim_EvrakSablonKurallari WHERE evrak_kural_id = ?", [(int)$m['evrak_kural_id']])) {
+                throw new Exception('Şablon kuralı kaldırılamadı.');
+            }
+        }
+        foreach ($kurallar as [$tur, $sektor, $unvan]) {
+            $db->insert('dbo.tanim_EvrakSablonKurallari', [
+                'evrak_kural_sablon_id'    => (int)$sablonId,
+                'evrak_kural_firma_tur_id' => $tur,
+                'evrak_kural_sektor_id'    => $sektor,
+                'evrak_kural_unvan_turu'   => $unvan,
+                'OlusturanKullanici'       => (int)$userId,
+            ]);
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -839,6 +1012,16 @@ class EvrakSetServis {
             return ['success' => false, 'message' => 'Şablon bulunamadı.'];
         }
 
+        // Kurallar yalnız form gönderdiyse değişir
+        $kurallar = null;
+        if (!empty($post['kurallar_gonderildi'])) {
+            $cozum = self::kurallariCoz($db, $post['kural'] ?? []);
+            if ($cozum['hata'] !== null) {
+                return ['success' => false, 'message' => $cozum['hata']];
+            }
+            $kurallar = $cozum['kurallar'];
+        }
+
         // Dosya
         $yeniYol = null;
         $dosya = $files['sablon_dosya'] ?? null;
@@ -897,20 +1080,41 @@ class EvrakSetServis {
             $veri['evrak_sablon_dosya_yolu'] = $yeniYol;
         }
 
-        if ($mevcut) {
-            $veri['GuncelleyenKullanici'] = (int)$userId;
-            $set = implode(', ', array_map(function ($k) { return "$k = ?"; }, array_keys($veri)));
-            $db->execute("UPDATE dbo.tanim_EvrakSablonlari SET $set, GuncellemeTarihi = GETDATE() WHERE evrak_sablon_id = ?",
-                array_merge(array_values($veri), [$id]));
-            if ($yeniYol && $mevcut['evrak_sablon_dosya_yolu']) {
-                BelgeHelper::dosyaSil($mevcut['evrak_sablon_dosya_yolu']);
+        // Şablon ve kuralları birlikte yazılır; biri hata verirse ikisi de geri alınır
+        $conn = $db->getConnection();
+        if (!sqlsrv_begin_transaction($conn)) {
+            throw new Exception('İşlem başlatılamadı.');
+        }
+        try {
+            if ($mevcut) {
+                $veri['GuncelleyenKullanici'] = (int)$userId;
+                $set = implode(', ', array_map(function ($k) { return "$k = ?"; }, array_keys($veri)));
+                if (!$db->execute("UPDATE dbo.tanim_EvrakSablonlari SET $set, GuncellemeTarihi = GETDATE() WHERE evrak_sablon_id = ?",
+                    array_merge(array_values($veri), [$id]))) {
+                    throw new Exception('Şablon güncellenemedi.');
+                }
+            } else {
+                $veri['OlusturanKullanici'] = (int)$userId;
+                $id = (int)$db->insert('dbo.tanim_EvrakSablonlari', $veri);
             }
-            return ['success' => true, 'message' => 'Şablon güncellendi.'];
+            if ($kurallar !== null) {
+                self::kurallariYaz($db, $id, $kurallar, $userId);
+            }
+            if (!sqlsrv_commit($conn)) {
+                throw new Exception('Şablon kaydedilemedi.');
+            }
+        } catch (Throwable $e) {
+            sqlsrv_rollback($conn);
+            if ($yeniYol) {
+                BelgeHelper::dosyaSil($yeniYol);
+            }
+            throw $e;
         }
 
-        $veri['OlusturanKullanici'] = (int)$userId;
-        $db->insert('dbo.tanim_EvrakSablonlari', $veri);
-        return ['success' => true, 'message' => 'Şablon eklendi.'];
+        if ($mevcut && $yeniYol && $mevcut['evrak_sablon_dosya_yolu']) {
+            BelgeHelper::dosyaSil($mevcut['evrak_sablon_dosya_yolu']);
+        }
+        return ['success' => true, 'message' => $mevcut ? 'Şablon güncellendi.' : 'Şablon eklendi.'];
     }
 
     public static function sablonSil($db, $permissions, $userId, $id) {

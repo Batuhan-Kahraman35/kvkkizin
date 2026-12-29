@@ -418,6 +418,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
+                // Pasife alınmış sektör yalnız firmada zaten kayıtlıysa kabul edilir
+                $sektorId = (int)($_POST['firma_sektor_id'] ?? 0) ?: null;
+                if ($sektorId !== null && !$db->fetchOne("
+                    SELECT kvkk_secenek_id FROM dbo.tanim_KvkkSecenekler
+                    WHERE kvkk_secenek_id = ? AND kvkk_secenek_tip = 'sektor'
+                      AND (Durum = 1 OR EXISTS (SELECT 1 FROM dbo.Firmalar WHERE firma_id = ? AND firma_sektor_id = kvkk_secenek_id))
+                ", [$sektorId, $firmaid])) {
+                    echo json_encode(['success' => false, 'message' => 'Seçilen sektör geçersiz!']);
+                    break;
+                }
+
                 $vknTc = trim($_POST['firma_vkn_tc'] ?? '');
                 if ($vknTc !== '') {
                     if (!preg_match('/^\d{10,11}$/', $vknTc)) {
@@ -602,6 +613,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'firma_ust_firma_id'         => $ustFirmaId,
                     'firma_adi'                  => $firmaAdi,
                     'firma_tur_id'               => $firmaTurId,
+                    'firma_sektor_id'            => $sektorId,
                     'firma_vkn_tc'               => $vknTc,
                     'firma_ticari_unvan'         => trim($_POST['firma_ticari_unvan'] ?? '') ?: null,
                     'firma_adres'                => $adresMetni ?: null,
@@ -1118,7 +1130,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <input type="text" class="form-control" id="firma_ticari_unvan" name="firma_ticari_unvan" maxlength="300">
                             </div>
 
-                            <div class="col-md-6">
+                            <div class="col-md-4">
                                 <label for="firma_tur_id" class="form-label">Firma Türü <span class="text-danger">*</span></label>
                                 <select class="form-select" id="firma_tur_id" name="firma_tur_id" required style="width: 100%;">
                                     <option value=""></option>
@@ -1129,7 +1141,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <div class="form-text">İstenen evraklar buna göre belirlenir</div>
                             </div>
 
-                            <div class="col-md-6">
+                            <div class="col-md-4">
+                                <label for="firma_sektor_id" class="form-label">Sektör</label>
+                                <select class="form-select" id="firma_sektor_id" name="firma_sektor_id" style="width: 100%;">
+                                    <option value=""></option>
+                                    <?php foreach ($db->fetchAll("
+                                        SELECT kvkk_secenek_id, kvkk_secenek_adi, Durum FROM dbo.tanim_KvkkSecenekler
+                                        WHERE kvkk_secenek_tip = 'sektor'
+                                          AND (Durum = 1 OR kvkk_secenek_id IN (SELECT firma_sektor_id FROM dbo.Firmalar WHERE firma_sektor_id IS NOT NULL))
+                                        ORDER BY kvkk_secenek_sira_no, kvkk_secenek_adi
+                                    ") as $sektor): ?>
+                                    <option value="<?= (int)$sektor['kvkk_secenek_id'] ?>"><?= htmlspecialchars($sektor['kvkk_secenek_adi']) ?><?= $sektor['Durum'] ? '' : ' (pasif)' ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <div class="form-text">Firmanın ana faaliyet alanı</div>
+                            </div>
+
+                            <div class="col-md-4">
                                 <label for="firma_ust_firma_id" class="form-label">Üst Firma</label>
                                 <select class="form-select" id="firma_ust_firma_id" name="firma_ust_firma_id" style="width: 100%;">
                                     <option value="">Yok (Ana Firma)</option>
@@ -1599,7 +1627,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }));
 
-            $('#firma_tur_id, #sms_operator_id').select2({
+            $('#firma_tur_id, #firma_sektor_id, #sms_operator_id').select2({
                 theme: 'bootstrap-5',
                 width: '100%',
                 dropdownParent: $('#firmaModal'),
@@ -1882,7 +1910,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('firma_max_kullanici_sayisi').value = 0;
             document.getElementById('firma_durum').checked = true;
             $('#firma_ust_firma_id').val('').trigger('change.select2');
-            $('#firma_il_id, #firma_tur_id, #sms_operator_id').val('').trigger('change.select2');
+            $('#firma_il_id, #firma_tur_id, #firma_sektor_id, #sms_operator_id').val('').trigger('change.select2');
             ilceDoldur([], '');
             yetkilileriGoster([], null);
             $('#smsBolumu').removeClass('d-none').prop('disabled', false);
@@ -2186,6 +2214,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         yetkilileriGoster(firma.yetkililer, firma.firma_yetkili_kullanici_id);
                         $('.firma-adres-alan').each(function() { this.value = firma[this.name] || ''; });
                         $('#firma_tur_id').val(firma.firma_tur_id || '').trigger('change.select2');
+                        $('#firma_sektor_id').val(firma.firma_sektor_id || '').trigger('change.select2');
                         $('#smsBolumu').toggleClass('d-none', firma.sms_hesap_var).prop('disabled', firma.sms_hesap_var);
                         document.getElementById('firma_basvuru_formu_linki').value = firma.firma_basvuru_formu_linki || '';
                         document.getElementById('firma_max_alt_firma_sayisi').value = firma.firma_max_alt_firma_sayisi ?? 0;

@@ -89,6 +89,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'degiskenler' => EvrakSetServis::degiskenler($db),
                     'sablonlar'   => EvrakSetServis::sablonlar($db, !$sablonYonetimi),
                     'olusturanlar'=> EvrakSetServis::olusturanlar($db, $firmaScopeIds),
+                    'kural_secenekleri' => $sablonYonetimi ? EvrakSetServis::kuralSecenekleri($db) : null,
                 ]]);
                 break;
 
@@ -102,6 +103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => [
                     'firma' => $cozum['firma'],
                     'detay' => $cozum['detay'],
+                    'oneri' => EvrakSetServis::onerilenSablonlar($db, $firmaId),
                     'duzenlenebilir' => $firmaDuzenle && EvrakSetServis::kapsamda($firmaDuzenleScopeIds, $firmaId),
                 ]]);
                 break;
@@ -136,6 +138,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $s = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $_POST['evrak_sablon_id'] ?? 0) : null;
                 if ($s) {
                     unset($s['evrak_sablon_dosya_yolu']);
+                    $s['kurallar'] = EvrakSetServis::sablonKurallari($db)[(int)$s['evrak_sablon_id']] ?? [];
                 }
                 echo json_encode($s ? ['success' => true, 'data' => $s] : ['success' => false, 'message' => 'Şablon bulunamadı.']);
                 break;
@@ -303,6 +306,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                                         <a href="#" class="small" id="sablonSecimiKaldir">Seçimi kaldır</a>
                                                     </span>
                                                 </label>
+                                                <div id="oneriBilgi"></div>
                                                 <div class="row g-2" id="sablonSecimListesi"></div>
                                             </div>
                                         </div>
@@ -403,6 +407,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                             <tr>
                                                 <th>Sıra</th>
                                                 <th>Şablon</th>
+                                                <th>Kimlere Önerilir</th>
                                                 <th>Kullanılan Değişkenler</th>
                                                 <th>Çıktı Adı</th>
                                                 <th>Kullanım</th>
@@ -507,6 +512,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <small class="text-muted" id="sablonDosyaYardim">En fazla <?= EvrakSetServis::SABLON_MAX_MB ?> MB. DOCX'te tanımsız <code>{{değişken}}</code> kabul edilmez; DOC ve PDF doldurulmadan olduğu gibi eklenir.</small>
                             </div>
                             <div class="col-md-12">
+                                <input type="hidden" name="kurallar_gonderildi" value="1">
+                                <label class="form-label d-flex justify-content-between">
+                                    <span>Kimlere Önerilir</span>
+                                    <a href="#" class="small" id="kuralEkleLink"><i class="bi bi-plus-lg"></i> Kural ekle</a>
+                                </label>
+                                <div id="kuralSatirlari"></div>
+                                <small class="text-muted">Kural yoksa tüm firmalara önerilir. Boş koşul "fark etmez" demektir; kurallardan birine uyan firmada evrak işaretli gelir.</small>
+                            </div>
+                            <div class="col-md-12">
                                 <div class="form-check form-switch">
                                     <input class="form-check-input" type="checkbox" role="switch" id="sablon_durum" name="Durum" value="1" checked>
                                     <label class="form-check-label" for="sablon_durum">Aktif</label>
@@ -547,6 +561,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         let dataTable, sablonTable, sablonModal, firmaBilgiModal;
         let degiskenler = [], sablonlar = [], firmaDetay = [], firmaKayit = null, iller = null;
         let currentfilters = {};
+        let firmaOneri = null, kuralSecenekleri = null, kuralSira = 0;
         let yenidenIdler = null; // "Yeniden hazırla" ile seçilen önceki setin evrakları
 
         function escapeHtml(text) {
@@ -633,11 +648,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 sablonTable = $('#sablonTable').DataTable({
                     language: { url: '//cdn.datatables.net/plug-ins/1.13.6/i18n/tr.json' },
                     order: [[0, 'asc']],
-                    columnDefs: [{ orderable: false, targets: [2, 6] }],
+                    columnDefs: [{ orderable: false, targets: [2, 3, 7] }],
                     pageLength: 25
                 });
                 $('button[data-bs-target="#tabSablonlar"]').on('shown.bs.tab', () => sablonTable.columns.adjust());
                 $('#sablonForm').on('submit', function(e) { e.preventDefault(); sablonKaydet(); });
+                $('#kuralEkleLink').on('click', function(e) { e.preventDefault(); kuralSatirEkle({}); });
+                $('#kuralSatirlari').on('click', '.kural-kaldir', function() { $(this).closest('.kural-satir').remove(); });
             }
             $('button[data-bs-target="#tabHazirla"]').on('shown.bs.tab', () => dataTable.columns.adjust());
 
@@ -651,7 +668,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             loadTanimlar();
             loadStats();
 
-            $('#firma_id').on('change', function() { yenidenIdler = null; firmaBilgiYukle($(this).val()); });
+            $('#firma_id').on('change', function() { yenidenIdler = null; firmaOneri = null; firmaBilgiYukle($(this).val(), true); });
             $('#eksikMesajLink').on('click', function(e) { e.preventDefault(); eksikMesajGoster(); });
             $('#sablonSecimListesi').on('change', '.sablon-sec', eksikleriIsaretle);
             $('#tumSablonlariSec').on('click', e => { e.preventDefault(); $('.sablon-sec').data('secili', true); $('.sablon-sec:not(:disabled)').prop('checked', true); eksikleriIsaretle(); });
@@ -727,6 +744,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!r.success) { showToast(r.message || 'Tanımlar yüklenemedi', 'error'); return; }
                 degiskenler = r.data.degiskenler;
                 sablonlar = r.data.sablonlar;
+                kuralSecenekleri = r.data.kural_secenekleri;
 
                 // Formdan girilen değişkenler (ör. yürürlük tarihi)
                 const $fd = $('#formDegiskenleri').empty();
@@ -779,23 +797,40 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             <td>${d.evrak_degisken_zorunlu == 1 ? '<span class="badge text-bg-danger">Zorunlu</span>' : '<span class="badge text-bg-light border">İsteğe bağlı</span>'}</td>
                         </tr>`).join(''));
                 }
+                oneriUygula();
                 eksikleriIsaretle();
             }, 'json');
         }
 
-        function firmaBilgiYukle(firmaId) {
+        // Firmanın kurallara uyan evraklarını işaretler; "Yeniden hazırla"da önceki setin seçimi korunur
+        function oneriUygula() {
+            const uyarilar = firmaOneri && !yenidenIdler ? firmaOneri.uyarilar : [];
+            $('#oneriBilgi').html(uyarilar.map(u => `<div class="alert alert-warning small py-2 mb-2"><i class="bi bi-exclamation-triangle"></i> ${escapeHtml(u)}</div>`).join(''));
+            if (!firmaOneri || yenidenIdler) return;
+            $('.sablon-sec').each(function() {
+                const uygun = firmaOneri.sablonlar.includes(parseInt(this.value, 10));
+                $(this).data('secili', uygun);
+                this.checked = !this.disabled && uygun;
+            });
+        }
+
+        // onerili: firma yeni seçildi, evrak seçimi öneriye göre yapılır
+        function firmaBilgiYukle(firmaId, onerili) {
             firmaDetay = [];
             firmaKayit = null;
             $('#firmaDuzenleLink').addClass('d-none');
             if (!firmaId) {
                 $('#firmaBilgiTablo').addClass('d-none');
                 $('#firmaBilgiBos').removeClass('d-none');
+                oneriUygula();
                 eksikleriIsaretle();
                 return;
             }
             $.post('', { action: 'firma_bilgi', firma_id: firmaId }, function(r) {
+                if (String($('#firma_id').val()) !== String(firmaId)) return; // bu sırada başka firma seçildi
                 if (!r.success) { showToast(r.message, 'error'); return; }
                 firmaKayit = r.data.firma;
+                firmaOneri = r.data.oneri;
                 firmaDetay = r.data.detay.filter(d => d.kaynak === 'firma');
                 $('#firmaDuzenleLink').toggleClass('d-none', !(permissions.firmaDuzenle && r.data.duzenlenebilir));
                 $('#firmaBilgiTablo tbody').html(firmaDetay.map(d => `
@@ -805,6 +840,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </tr>`).join(''));
                 $('#firmaBilgiBos').addClass('d-none');
                 $('#firmaBilgiTablo').removeClass('d-none');
+                if (onerili) oneriUygula();
                 eksikleriIsaretle();
             }, 'json');
         }
@@ -1067,6 +1103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 sablonTable.row.add([
                     s.evrak_sablon_sira_no,
                     `<strong>${escapeHtml(s.evrak_sablon_adi)}</strong><br><small class="text-muted">${escapeHtml(s.evrak_sablon_kod)}${s.dosya_var == 1 ? ' · ' + escapeHtml((s.uzanti || '').toUpperCase()) + ' · ' + formatBoyut(s.dosya_boyut) : ' · <span class="text-danger">dosya yok</span>'}${s.evrak_sablon_klasor ? `<br><i class="bi bi-folder2"></i> ${escapeHtml(s.evrak_sablon_klasor)}` : ''}</small>`,
+                    (s.kurallar || []).map(k => `<span class="badge text-bg-info me-1">${escapeHtml(kuralMetni(k))}</span>`).join('') || '<span class="text-muted">Herkese</span>',
                     (s.degiskenler || []).map(degiskenRozet).join(' ') || '<span class="text-muted">-</span>',
                     escapeHtml(s.evrak_sablon_cikti_adi),
                     `${s.kullanim} set`,
@@ -1077,8 +1114,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             sablonTable.draw();
         }
 
+        function kuralMetni(k) {
+            const unvan = (kuralSecenekleri.unvanlar.find(u => u.id === k.unvan) || {}).adi;
+            return [k.tur_adi, k.sektor_adi, unvan].filter(Boolean).join(' + ');
+        }
+
+        function kuralSatirEkle(k) {
+            const i = kuralSira++;
+            const secim = (ad, etiket, liste, secili) => `
+                <div class="col">
+                    <select class="form-select kural-sec" name="kural[${i}][${ad}]" data-placeholder="${etiket}" aria-label="${etiket}" style="width: 100%;">
+                        <option value=""></option>
+                        ${liste.map(x => `<option value="${escapeHtml(String(x.id))}"${String(x.id) === String(secili ?? '') ? ' selected' : ''}>${escapeHtml(x.adi)}</option>`).join('')}
+                    </select>
+                </div>`;
+            const $satir = $(`<div class="row g-2 mb-2 kural-satir">
+                ${secim('tur', 'Firma türü', kuralSecenekleri.turler, k.tur_id)}
+                ${secim('sektor', 'Sektör', kuralSecenekleri.sektorler, k.sektor_id)}
+                ${secim('unvan', 'A.Ş. / LTD', kuralSecenekleri.unvanlar, k.unvan)}
+                <div class="col-auto"><button type="button" class="btn btn-outline-danger kural-kaldir" title="Kuralı kaldır"><i class="bi bi-x-lg"></i></button></div>
+            </div>`).appendTo('#kuralSatirlari');
+            $satir.find('.kural-sec').each(function() {
+                $(this).select2({ theme: 'bootstrap-5', width: '100%', placeholder: $(this).data('placeholder'), allowClear: true, dropdownParent: $('#sablonModal') });
+            });
+        }
+
         function sablonYeni() {
             document.getElementById('sablonForm').reset();
+            $('#kuralSatirlari').empty();
             $('#evrak_sablon_id').val('');
             $('#sablonModalLabel').text('Yeni Şablon');
             $('#sablonDosyaZorunlu').removeClass('d-none');
@@ -1090,6 +1153,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!r.success) { showToast(r.message, 'error'); return; }
                 const s = r.data;
                 document.getElementById('sablonForm').reset();
+                $('#kuralSatirlari').empty();
+                (s.kurallar || []).forEach(kuralSatirEkle);
                 $('#evrak_sablon_id').val(s.evrak_sablon_id);
                 $('#evrak_sablon_adi').val(s.evrak_sablon_adi);
                 $('#evrak_sablon_kod').val(s.evrak_sablon_kod);

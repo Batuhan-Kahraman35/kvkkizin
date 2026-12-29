@@ -53,8 +53,11 @@ class KvkkServis {
                 (SELECT COUNT(*) FROM dbo.Kvkk_Iliskiler
                   WHERE kvkk_iliski_secenek_id = ? OR kvkk_iliski_alici_rolu_id = ? OR kvkk_iliski_tedbir_durum_id = ?) AS iliski,
                 (SELECT COUNT(*) FROM dbo.Kvkk_Riskler WHERE kvkk_risk_seviye_id = ? OR kvkk_risk_durum_id = ?) AS risk,
-                (SELECT COUNT(*) FROM dbo.Kvkk_Versiyonlar WHERE kvkk_versiyon_durum_id = ?) AS versiyon
-        ", array_fill(0, 13, $id));
+                (SELECT COUNT(*) FROM dbo.Kvkk_Versiyonlar WHERE kvkk_versiyon_durum_id = ?) AS versiyon,
+                (SELECT COUNT(*) FROM dbo.Firmalar WHERE firma_sektor_id = ?) AS firma_sektor,
+                (SELECT COUNT(*) FROM dbo.tanim_EvrakSablonKurallari WHERE evrak_kural_sektor_id = ?) AS evrak_kural,
+                (SELECT COUNT(*) FROM dbo.tanim_SektorFaaliyetKodlari WHERE sektor_faaliyet_sektor_id = ?) AS faaliyet_kodu
+        ", array_fill(0, 16, $id));
 
         $etiketler = [
             'alt_kayit' => 'alt tanım',
@@ -64,6 +67,9 @@ class KvkkServis {
             'iliski'    => 'envanter ilişkisi',
             'risk'      => 'risk kaydı',
             'versiyon'  => 'versiyon',
+            'firma_sektor'  => 'firma sektörü',
+            'evrak_kural'   => 'evrak şablonu kuralı',
+            'faaliyet_kodu' => 'faaliyet kodu eşlemesi',
         ];
 
         $kullanim = [];
