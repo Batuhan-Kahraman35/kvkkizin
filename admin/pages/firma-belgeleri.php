@@ -10,6 +10,8 @@ require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../includes/PageAuth.php';
 require_once __DIR__ . '/../includes/BelgeHelper.php';
 require_once __DIR__ . '/../includes/BelgeServis.php';
+require_once __DIR__ . '/../includes/EvrakSetServis.php';
+require_once __DIR__ . '/../includes/PanelEvrak.php';
 requireAuth();
 
 $user = Auth::user();
@@ -47,6 +49,11 @@ $firmaKapsamdaMi = function ($firmaId) use ($firmaScopeIds) {
     }
     return in_array((int)$firmaId, $firmaScopeIds, true);
 };
+
+// Operatör panelinden toplu evrak alma: yalnız tüm firmaları gören ve SMS hesaplarına erişen kullanıcılar
+$smsPermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'sms-hesaplari.php');
+$panelCekebilir = $firmaScopeIds === null && empty($permissions['can_view_own_records'])
+    && !empty($permissions['can_add']) && !empty($smsPermissions['has_access']);
 
 $siteAyarlari = $db->fetchOne("SELECT TOP 1 site_ayarlari_site_title FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC");
 $siteTitle = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Portal';
@@ -108,6 +115,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             case 'delete':
                 echo json_encode(BelgeServis::sil($db, $firmaScopeIds, $permissions, $_POST['firma_belge_id'] ?? 0));
+                break;
+
+            case 'panel_firmalar':
+            case 'panel_evrak_bul':
+            case 'panel_evrak_al':
+                if (!$panelCekebilir) {
+                    echo json_encode(['success' => false, 'message' => 'Bu işlem için yetkiniz yok!']);
+                    break;
+                }
+                // Panel isteği uzun sürer; kullanıcının diğer sekmeleri oturum kilidinde beklemesin
+                session_write_close();
+
+                if ($action === 'panel_firmalar') {
+                    echo json_encode(['success' => true, 'data' => array_map(fn($h) => [
+                        'firma_id'     => (int)$h['firma_id'],
+                        'firma_adi'    => $h['firma_adi'],
+                        'operator_id'  => (int)$h['sms_hesap_operator_id'],
+                        'operator_adi' => $h['sms_operator_adi'],
+                    ], PanelEvrak::hesaplar($db))]);
+                    break;
+                }
+                $firmaId = (int)($_POST['firma_id'] ?? 0);
+                $hesap = PanelEvrak::hesaplar($db, $firmaId)[0] ?? null;
+                $panel = $hesap ? SmsPanel::getir($hesap['sms_hesap_operator_id']) : null;
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı veya panel bağlantısı yok.']);
+                    break;
+                }
+                if ($action === 'panel_evrak_bul') {
+                    echo json_encode(PanelEvrak::eksikler($db, $panel, $hesap['sms_hesap_kullanici_adi'], $firmaId));
+                    break;
+                }
+                $secilen = array_filter((array)($_POST['belge_tipi_idleri'] ?? []), 'is_numeric');
+                echo json_encode($secilen
+                    ? PanelEvrak::al($db, $panel, $hesap['sms_hesap_kullanici_adi'], $firmaId, $secilen, $user['kullanici_id'])
+                    : ['success' => false, 'message' => 'Evrak seçilmedi.']);
                 break;
 
             case 'stats':
@@ -288,6 +331,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <div class="card-header">
                             <h3 class="card-title">Belge Listesi</h3>
                             <div class="card-tools">
+                                <?php if ($panelCekebilir): ?>
+                                <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#panelCekModal" title="SMS operatör panelinde olup bizde olmayan evrakları tüm firmalar için arar">
+                                    <i class="bi bi-cloud-download"></i> Eksikleri Panelden Çek
+                                </button>
+                                <?php endif; ?>
                                 <?php if ($permissions['can_add']): ?>
                                 <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#belgeModal" onclick="resetForm()">
                                     <i class="bi bi-cloud-upload"></i> Yeni Belge Yükle
@@ -459,6 +507,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </div>
         </div>
     </div>
+
+    <?php if ($panelCekebilir): ?>
+    <!-- Eksikleri Panelden Çek -->
+    <div class="modal fade" id="panelCekModal" tabindex="-1" aria-labelledby="panelCekBaslik" aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="panelCekBaslik"><i class="bi bi-cloud-download"></i> Eksikleri Panelden Çek</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-light border small py-2">
+                        <i class="bi bi-info-circle"></i> Önce firmalar taranır, kayıt yazılmaz. Seçtiğiniz evraklar indirilip onay bekler durumda eklenir.
+                        Firmada aktif belgesi olan türe dokunulmaz. İşlem sürerken bu sayfa açık kalmalıdır.
+                    </div>
+                    <div class="d-flex justify-content-between small mb-1">
+                        <span id="panelCekMetin"></span><span id="panelCekSayi"></span>
+                    </div>
+                    <div class="progress mb-2" style="height: 20px;">
+                        <div class="progress-bar" id="panelCekBar" style="width: 0%"></div>
+                    </div>
+                    <div class="small mb-2" id="panelCekHatalar"></div>
+                    <div class="form-check form-switch d-none mb-2" id="panelCekTumuAlani">
+                        <input class="form-check-input" type="checkbox" role="switch" id="panelCekTumu" value="1" checked>
+                        <label class="form-check-label" for="panelCekTumu">Tümünü seç</label>
+                    </div>
+                    <div class="table-responsive">
+                        <table class="table table-sm table-bordered align-middle mb-0 d-none" id="panelCekTablo">
+                            <thead class="table-light">
+                                <tr><th class="text-center" style="width:60px">Seç</th><th>Firma</th><th>Operatör</th><th>Belge</th><th>Dosya</th><th>Sonuç</th></tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" id="panelCekKapat">Kapat</button>
+                    <button type="button" class="btn btn-warning d-none" id="panelCekDurdur"><i class="bi bi-stop-circle"></i> Durdur</button>
+                    <button type="button" class="btn btn-outline-primary" id="panelCekTara"><i class="bi bi-search"></i> Firmaları Tara</button>
+                    <button type="button" class="btn btn-primary" id="panelCekAl" disabled><i class="bi bi-cloud-download"></i> Seçilenleri Al</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
 
     <script src="https://code.jquery.com/jquery-3.7.0.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@popperjs/core@2.11.8/dist/umd/popper.min.js" crossorigin="anonymous"></script>
@@ -1113,6 +1206,153 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             );
         }
+
+        <?php if ($panelCekebilir): ?>
+        // ===================================================================
+        // Eksikleri Panelden Çek: firmalar tek tek işlenir, yarıda kalan iş kaldığı yerden sürer
+        // ===================================================================
+        let panelFirmalar = [];      // { firma_id, firma_adi, operator_id, operator_adi, tarandi, hata }
+        let panelIslem = null;       // sürerken { dur: false }
+
+        const panelIstek = veri => new Promise(bitti => $.post('', veri, bitti, 'json')
+            .fail(() => bitti({ success: false, message: 'Sunucuya ulaşılamadı' })));
+
+        function panelDurumYaz(metin, sira, toplam) {
+            const yuzde = toplam ? Math.round(sira * 100 / toplam) : 0;
+            $('#panelCekMetin').text(metin);
+            $('#panelCekSayi').text(toplam ? `${sira} / ${toplam} firma` : '');
+            $('#panelCekBar').css('width', yuzde + '%').text(toplam ? yuzde + '%' : '');
+        }
+
+        function panelHatalariYaz() {
+            // Aynı nedenle kalan firmalar tek satırda toplanır
+            const nedenler = {};
+            panelFirmalar.filter(f => f.hata).forEach(f => (nedenler[f.hata] = nedenler[f.hata] || []).push(f.firma_adi));
+            $('#panelCekHatalar').html(Object.entries(nedenler).map(([neden, adlar]) =>
+                `<div class="text-danger" title="${escapeHtml(adlar.join(', '))}"><i class="bi bi-x-circle"></i> <b>${escapeHtml(adlar.length > 1 ? adlar.length + ' firma' : adlar[0])}</b>: ${escapeHtml(neden)}</div>`).join(''));
+        }
+
+        function panelDugmeler() {
+            const suruyor = !!panelIslem, kalan = panelFirmalar.filter(f => !f.tarandi).length;
+            $('#panelCekDurdur').toggleClass('d-none', !suruyor).prop('disabled', false);
+            $('#panelCekKapat, #panelCekModal .btn-close').prop('disabled', suruyor);
+            $('#panelCekTara').prop('disabled', suruyor || !kalan).html('<i class="bi bi-search"></i> '
+                + (kalan && kalan < panelFirmalar.length ? `Kalan ${kalan} Firmayı Tara` : 'Firmaları Tara'));
+            const secili = $('.panel-cek-sec:checked').length;
+            $('#panelCekAl').prop('disabled', suruyor || !secili).html(`<i class="bi bi-cloud-download"></i> Seçilenleri Al${secili ? ' (' + secili + ')' : ''}`);
+            $('.panel-cek-sec:not([data-kapali]), #panelCekTumu').prop('disabled', suruyor);
+        }
+
+        // Firmaları sırayla işler. Oturumu kapalı operatörün kalan firmaları denenmez.
+        // islem(firma) panel yanıtını döner; hata mesajı firmaya yazılır
+        async function panelSirayla(firmalar, metin, islem) {
+            const bu = panelIslem = { dur: false }, kapali = {};
+            panelDugmeler();
+            let sira = 0;
+            for (const f of firmalar) {
+                if (bu.dur) break;
+                panelDurumYaz(`${metin}: ${f.firma_adi}`, sira, firmalar.length);
+                if (kapali[f.operator_id]) {
+                    f.hata = kapali[f.operator_id];
+                } else {
+                    const r = await islem(f);
+                    f.hata = r.success || r.eklenen ? '' : r.message;
+                    if (r.oturum_kapali) f.hata = kapali[f.operator_id] = `${f.operator_adi} panel oturumu kapalı, SMS Operatör Yönetimi sayfasından bağlanıp yeniden deneyin.`;
+                }
+                panelHatalariYaz();
+                sira++;
+            }
+            panelIslem = null;
+            panelDurumYaz(bu.dur ? 'Durduruldu, kaldığı yerden devam edebilirsiniz.' : 'Tamamlandı.', sira, firmalar.length);
+            panelDugmeler();
+        }
+
+        function panelSatirlari(f, evraklar) {
+            $('#panelCekTablo tbody').append(evraklar.map(e => `<tr>
+                <td><div class="form-check form-switch d-flex justify-content-center mb-0">
+                    <input class="form-check-input panel-cek-sec" type="checkbox" role="switch" data-firma="${f.firma_id}" data-ad="${escapeHtml(e.ad)}" value="${e.belge_tipi_id}" ${e.engel ? 'data-kapali="1"' : 'checked'} disabled>
+                    <label class="form-check-label"></label></div></td>
+                <td>${escapeHtml(f.firma_adi)}</td><td>${escapeHtml(f.operator_adi)}</td><td>${escapeHtml(e.ad)}</td>
+                <td><small>${escapeHtml(e.uzanti.toUpperCase())}${e.boyut ? ' · ' + formatBoyut(e.boyut) : ''}</small></td>
+                <td class="panel-cek-sonuc">${e.engel ? `<span class="badge text-bg-warning">Alınamaz</span> <small>${escapeHtml(e.engel)}</small>` : ''}</td></tr>`).join(''));
+            $('#panelCekTablo, #panelCekTumuAlani').toggleClass('d-none', !$('.panel-cek-sec').length);
+        }
+
+        async function panelTara() {
+            await panelSirayla(panelFirmalar.filter(f => !f.tarandi), 'Taranıyor', async f => {
+                const r = await panelIstek({ action: 'panel_evrak_bul', firma_id: f.firma_id });
+                if (r.success) {
+                    f.tarandi = true;
+                    panelSatirlari(f, r.evraklar);
+                }
+                return r;
+            });
+            const n = $('.panel-cek-sec').length;
+            $('#panelCekMetin').append(` ${n ? n + ' eksik evrak bulundu.' : 'Eksik evrak bulunamadı.'}`);
+        }
+
+        async function panelAl() {
+            const secililer = f => $(`.panel-cek-sec[data-firma="${f.firma_id}"]:checked`);
+            const firmalar = panelFirmalar.filter(f => secililer(f).length), adet = $('.panel-cek-sec:checked').length;
+            const onay = await Swal.fire({
+                target: document.getElementById('panelCekModal'), icon: 'question', title: 'Evraklar alınsın mı?',
+                text: `${firmalar.length} firmanın ${adet} evrakı panelden indirilip Firma Belgeleri'ne eklenecek.`,
+                showCancelButton: true, confirmButtonText: 'Evet, al', cancelButtonText: 'Vazgeç'
+            });
+            if (!onay.isConfirmed) return;
+
+            let eklenen = 0;
+            await panelSirayla(firmalar, 'Alınıyor', async f => {
+                let r;
+                // Büyük evraklar tek isteğe sığmaz, kalanlar ardışık isteklerle alınır
+                do {
+                    const $sec = secililer(f);
+                    r = await panelIstek({ action: 'panel_evrak_al', firma_id: f.firma_id, belge_tipi_idleri: $sec.map((i, el) => el.value).get() });
+                    // Panele ulaşılamadıysa seçim kalır, yeniden denenebilir
+                    if (r.eklenen) $sec.filter((i, el) => !r.kalan.includes(+el.value)).each((i, el) => {
+                        const ad = $(el).attr('data-ad'), eklendi = r.eklenen.includes(ad);
+                        const neden = r.alinamayan.find(m => m.startsWith(ad + ': '));
+                        if (eklendi) eklenen++;
+                        $(el).prop('checked', false).attr('data-kapali', '1').closest('tr').find('.panel-cek-sonuc').html(eklendi
+                            ? '<span class="badge text-bg-success">Eklendi</span>'
+                            : `<span class="badge text-bg-warning">Alınamadı</span> <small>${escapeHtml(neden ? neden.substring(ad.length + 2) : 'Firmada bu türde aktif belge var veya panelde bulunamadı')}</small>`);
+                    });
+                } while (r.kalan && r.kalan.length && !panelIslem.dur);
+                return r;
+            });
+            $('#panelCekMetin').append(` ${eklenen} evrak eklendi.`);
+            showToast(`${eklenen} evrak eklendi`, eklenen ? 'success' : 'warning');
+            if (eklenen) {
+                loadBelgeList();
+                loadStats();
+            }
+        }
+
+        $(function() {
+            $('#panelCekModal').on('show.bs.modal', async e => {
+                if (e.target.id !== 'panelCekModal') return;
+                panelFirmalar = [];
+                $('#panelCekTablo tbody, #panelCekHatalar').empty();
+                $('#panelCekTablo, #panelCekTumuAlani').addClass('d-none');
+                $('#panelCekTumu').prop('checked', true);
+                panelDurumYaz('Firmalar yükleniyor...', 0, 0);
+                panelDugmeler();
+                const r = await panelIstek({ action: 'panel_firmalar' });
+                panelFirmalar = r.success ? r.data : [];
+                panelDurumYaz(r.success ? `SMS hesabı olan ${panelFirmalar.length} firma taranacak.` : r.message, 0, 0);
+                panelDugmeler();
+            }).on('hide.bs.modal', e => { if (panelIslem) e.preventDefault(); });
+            $('#panelCekTara').on('click', panelTara);
+            $('#panelCekAl').on('click', panelAl);
+            $('#panelCekDurdur').on('click', function() {
+                if (panelIslem) panelIslem.dur = true;
+                $(this).prop('disabled', true);
+            });
+            $('#panelCekTumu').on('change', function() { $('.panel-cek-sec:not([data-kapali])').prop('checked', this.checked); panelDugmeler(); });
+            $('#panelCekTablo').on('change', '.panel-cek-sec', panelDugmeler);
+            window.addEventListener('beforeunload', e => { if (panelIslem) { e.preventDefault(); e.returnValue = ''; } });
+        });
+        <?php endif; ?>
     </script>
 </body>
 </html>

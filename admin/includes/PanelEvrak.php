@@ -12,6 +12,30 @@ require_once __DIR__ . '/SmsPanelGonderim.php';
 
 class PanelEvrak {
 
+    /** Sunucu 90 sn süren isteği keser ve panel oturumu düşer; bu süreden (sn) sonra yeni dosya indirilmez */
+    const INDIRME_SURESI = 25;
+
+    /**
+     * Firmaların operatör panelinde aranacağı SMS hesapları (firma başına bir hesap)
+     *
+     * @param int|null $firmaId null ise tüm aktif firmalar
+     */
+    public static function hesaplar($db, $firmaId = null) {
+        return $db->fetchAll("
+            SELECT f.firma_id, f.firma_adi, h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
+            FROM dbo.Firmalar f
+            CROSS APPLY (
+                SELECT TOP 1 sms_hesap_id, sms_hesap_kullanici_adi, sms_hesap_operator_id
+                FROM dbo.SmsHesaplari
+                WHERE sms_hesap_firma_id = f.firma_id AND sms_hesap_kullanici_adi <> ''
+                ORDER BY Durum DESC, sms_hesap_varsayilan DESC, sms_hesap_id
+            ) h
+            INNER JOIN dbo.SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
+            WHERE " . ($firmaId === null ? 'f.firma_durum = 1' : 'f.firma_id = ?') . "
+            ORDER BY f.firma_adi
+        ", $firmaId === null ? [] : [(int)$firmaId]);
+    }
+
     /**
      * Panelde olup firmada bulunmayan evraklar. Kayıt yazmaz, dosya indirmez.
      *
@@ -39,9 +63,10 @@ class PanelEvrak {
 
     /**
      * Seçilen evrakları panelden indirip firmaya ekler. Biri alınamazsa diğerleri yine eklenir.
+     * Süreye sığmayan evraklar 'kalan' ile döner, yeniden çağrılarak alınır.
      *
      * @param int[] $belgeTipiIdleri
-     * @return array ['success', 'message', 'eklenen' => [ad, ...], 'alinamayan' => ['ad: neden', ...]]
+     * @return array ['success', 'message', 'eklenen' => [ad, ...], 'alinamayan' => ['ad: neden', ...], 'kalan' => [belge_tipi_id, ...]]
      */
     public static function al($db, $panel, $kullaniciAdi, $firmaId, array $belgeTipiIdleri, $userId) {
         $belgeTipiIdleri = array_map('intval', $belgeTipiIdleri);
@@ -52,14 +77,24 @@ class PanelEvrak {
             if (!$liste['success']) {
                 return $liste;
             }
-            $inen = [];
+            $inen = $kalan = [];
+            $indirildi = false;
             foreach (self::eslestir($db, $liste['liste'], $firmaId) as $e) {
-                if (in_array((int)$e['tip']['belge_tipi_id'], $belgeTipiIdleri, true)) {
-                    $e['icerik'] = $e['engel'] === '' ? SmsPanel::sayfa($panel, self::yol($uuid, $e['url'])) : '';
-                    $inen[] = $e;
+                if (!in_array((int)$e['tip']['belge_tipi_id'], $belgeTipiIdleri, true)) {
+                    continue;
                 }
+                $e['icerik'] = '';
+                if ($e['engel'] === '') {
+                    if ($indirildi && microtime(true) - $_SERVER['REQUEST_TIME_FLOAT'] > self::INDIRME_SURESI) {
+                        $kalan[] = $e['tip'];
+                        continue;
+                    }
+                    $e['icerik'] = SmsPanel::sayfa($panel, self::yol($uuid, $e['url']), 45);
+                    $indirildi = true;
+                }
+                $inen[] = $e;
             }
-            return ['success' => true, 'message' => '', 'inen' => $inen];
+            return ['success' => true, 'message' => '', 'inen' => $inen, 'kalan' => $kalan];
         });
         if (!$sonuc['success']) {
             return $sonuc;
@@ -88,12 +123,16 @@ class PanelEvrak {
                 $alinamayan[] = "$ad: {$kayit['message']}";
             }
         }
+        foreach ($sonuc['kalan'] as $tip) {
+            $alinamayan[] = "{$tip['belge_tipi_adi']}: Süre yetmedi, yeniden alın.";
+        }
 
         return [
             'success'    => (bool)$eklenen,
             'message'    => $eklenen ? count($eklenen) . ' evrak eklendi: ' . implode(', ', $eklenen) : 'Panelden evrak eklenmedi.',
             'eklenen'    => $eklenen,
             'alinamayan' => $alinamayan,
+            'kalan'      => array_map(fn($tip) => (int)$tip['belge_tipi_id'], $sonuc['kalan']),
         ];
     }
 

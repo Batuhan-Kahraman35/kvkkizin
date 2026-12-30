@@ -301,8 +301,9 @@ class SmsPanel {
         return json_decode(html_entity_decode($m[1], ENT_QUOTES), true)['username'] ?? null;
     }
 
-    /** musteriOlarak() içinde panel sayfasının ham içeriği */
-    public static function sayfa($panel, $yol) {
+    /** musteriOlarak() içinde panel sayfasının ham içeriği; büyük dosyada $zamanAsimi (sn) verilir */
+    public static function sayfa($panel, $yol, $zamanAsimi = 0) {
+        $panel['sms_operator_zaman_asimi'] = max((int)$panel['sms_operator_zaman_asimi'], $zamanAsimi);
         $sonuc = self::$musteriOturumu !== null ? self::istek($panel, self::$musteriOturumu, 'GET', $yol) : null;
         return $sonuc && $sonuc['http_kod'] === 200 ? $sonuc['ham'] : '';
     }

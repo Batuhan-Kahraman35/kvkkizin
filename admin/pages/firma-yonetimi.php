@@ -130,13 +130,7 @@ $firmaKapsamdaMi = function ($firmaId) use ($firmaScopeIds, $sadeceKendiKayitlar
 };
 
 /** Firmanın operatör panelinde aranacağı SMS hesabı */
-$panelHesabi = fn($firmaId) => $db->fetchOne("
-    SELECT TOP 1 h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
-    FROM SmsHesaplari h
-    INNER JOIN SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
-    WHERE h.sms_hesap_firma_id = ? AND h.sms_hesap_kullanici_adi <> ''
-    ORDER BY h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
-", [(int)$firmaId]);
+$panelHesabi = fn($firmaId) => PanelEvrak::hesaplar($db, (int)$firmaId)[0] ?? null;
 
 $siteAyarlari = $db->fetchOne("SELECT TOP 1 site_ayarlari_site_title FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC");
 $siteTitle = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Portal';
