@@ -161,6 +161,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 echo json_encode(['success' => true, 'data' => $form]);
                 break;
 
+            case 'metin_kaynaklari':
+                $firmaId = (int)($_POST['firma_id'] ?? 0);
+                if (!$firmaKapsamdaMi($firmaId)) {
+                    echo json_encode(['success' => false, 'message' => 'Firmaya erişim yetkiniz yok']);
+                    break;
+                }
+                echo json_encode(['success' => true, 'data' => formMetinKaynaklari($db, $firmaScopeIds, $firmaId, $_POST['form_id'] ?? 0)]);
+                break;
+
+            case 'metin_getir':
+                $kaynak = formMetinleriGetir($db, $firmaScopeIds, $_POST['kaynak_form_id'] ?? 0, $_POST['firma_id'] ?? 0);
+                echo json_encode($kaynak
+                    ? ['success' => true, 'data' => $kaynak]
+                    : ['success' => false, 'message' => 'Form bulunamadı veya erişim yetkiniz yok']);
+                break;
+
             case 'save':
                 echo json_encode(formKaydet($db, $user, $permissions, $firmaScopeIds, $_POST));
                 break;
@@ -517,6 +533,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         </div>
                                     </div>
                                     <div class="col-md-12">
+                                        <label for="metinKaynak" class="form-label">Metinleri Başka Formdan Al</label>
+                                        <select class="form-select" id="metinKaynak" style="width: 100%;"></select>
+                                        <div class="form-text">Aynı sektördeki formlar üstte listelenir. Seçilen formun metinleri aşağıya gelir, Kaydet'e basmadan kaydedilmez.</div>
+                                        <div class="alert alert-warning small mt-2 mb-0 d-none" id="metinKaynakUyari"></div>
+                                    </div>
+                                    <div class="col-md-12">
                                         <label for="form_aydinlatma_metni" class="form-label">Aydınlatma Metni</label>
                                         <textarea class="form-control" id="form_aydinlatma_metni" name="form_aydinlatma_metni" rows="5"></textarea>
                                     </div>
@@ -668,6 +690,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 width: '100%',
                 placeholder: 'Seçiniz...',
                 dropdownParent: $('#formModal')
+            });
+
+            $('#metinKaynak').select2({
+                theme: 'bootstrap-5',
+                width: '100%',
+                placeholder: 'Form seçin...',
+                allowClear: true,
+                dropdownParent: $('#formModal')
+            }).on('select2:select', function() { metinleriAl($(this).val()); });
+
+            $('#firma_id').on('change', metinKaynaklariYukle);
+            document.getElementById('formModal').addEventListener('show.bs.modal', function() {
+                alinanMetinler = {};
+                metinKaynaklariYukle();
             });
 
             // URL'den gelen firma filtresi (Firma Yönetimi'nden geliş)
@@ -918,6 +954,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $('#form_dil_id').val($('#form_dil_id option:first').val()).trigger('change.select2');
             $('#formLinkKutu').addClass('d-none');
             bootstrap.Tab.getOrCreateInstance(document.querySelector('[data-bs-target="#tabGenel"]')).show();
+        }
+
+        function metinKaynaklariYukle() {
+            const firmaId = $('#firma_id').val();
+            $('#metinKaynak').empty().append(new Option('', '')).trigger('change.select2');
+            $('#metinKaynakUyari').addClass('d-none');
+            if (!firmaId) return;
+
+            $.post('', { action: 'metin_kaynaklari', firma_id: firmaId, form_id: $('#form_id').val() }, function(r) {
+                // Yanıt gelene kadar firma değiştiyse eski liste kullanılmaz
+                if (!r.success || $('#firma_id').val() !== firmaId) return;
+                const $secim = $('#metinKaynak').empty().append(new Option('', ''));
+                [['firma', 'Bu firmanın formları'], ['sektor', 'Aynı sektör'], ['diger', 'Diğer formlar']].forEach(([grup, baslik]) => {
+                    const liste = r.data.filter(f => f.grup === grup);
+                    if (!liste.length) return;
+                    const $grup = $('<optgroup>').attr('label', baslik);
+                    liste.forEach(f => $grup.append(new Option(f.firma_adi + ' / ' + f.form_adi + (f.form_dil_adi ? ' (' + f.form_dil_adi + ')' : ''), f.form_id)));
+                    $secim.append($grup);
+                });
+                $secim.trigger('change.select2');
+            }, 'json');
+        }
+
+        // Kaynak formdan gelip elle değiştirilmemiş metinler: başka kaynak seçilince temizlenir, iki firmanın metni karışmaz
+        let alinanMetinler = {};
+
+        function metinleriAl(kaynakId) {
+            const firmaId = $('#firma_id').val();
+            $('#metinKaynakUyari').addClass('d-none');
+            $.post('', { action: 'metin_getir', kaynak_form_id: kaynakId, firma_id: firmaId }, async function(r) {
+                if (!r.success) {
+                    showToast(r.message || 'Metinler alınamadı', 'error');
+                    return;
+                }
+                const metinler = r.data.metinler;
+                const dolu = Object.keys(metinler).some(alan => {
+                    const mevcut = $('#' + alan).val();
+                    return mevcut.trim() !== '' && mevcut !== alinanMetinler[alan] && mevcut !== metinler[alan].replace(/\r\n/g, '\n');
+                });
+                if (dolu) {
+                    const onay = await Swal.fire({
+                        title: 'Mevcut metinler değişsin mi?',
+                        text: 'Bu formdaki metinlerin yerine seçilen formun metinleri gelecek.',
+                        icon: 'question',
+                        showCancelButton: true,
+                        confirmButtonText: 'Değiştir',
+                        cancelButtonText: 'Vazgeç'
+                    });
+                    if (!onay.isConfirmed) {
+                        $('#metinKaynak').val('').trigger('change.select2');
+                        return;
+                    }
+                }
+                if ($('#firma_id').val() !== firmaId || $('#metinKaynak').val() !== kaynakId) return;
+                Object.keys(alinanMetinler).forEach(alan => {
+                    if ($('#' + alan).val() === alinanMetinler[alan]) $('#' + alan).val('');
+                });
+                alinanMetinler = {};
+                Object.keys(metinler).forEach(alan => {
+                    alinanMetinler[alan] = $('#' + alan).val(metinler[alan]).val();
+                });
+                if (r.data.kalanlar.length) {
+                    $('#metinKaynakUyari').text('Metinde kaynak firmaya ait bilgi kalmış, kaydetmeden düzeltin: ' + r.data.kalanlar.join(', ')).removeClass('d-none');
+                }
+                showToast('Metinler getirildi, kontrol edip kaydedin', 'success');
+            }, 'json').fail(function() {
+                showToast('Metinler alınırken hata oluştu', 'error');
+            });
         }
 
         function yeniForm() {

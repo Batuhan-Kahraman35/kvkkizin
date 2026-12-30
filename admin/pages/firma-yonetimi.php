@@ -11,6 +11,7 @@ require_once __DIR__ . '/../includes/SertifikaServis.php';
 require_once __DIR__ . '/../includes/SmsPanel.php';
 require_once __DIR__ . '/../includes/SmsAktivasyon.php';
 require_once __DIR__ . '/../includes/SmsPanelGonderim.php';
+require_once __DIR__ . '/../includes/PanelEvrak.php';
 require_once __DIR__ . '/../includes/FirmaAdres.php';
 require_once __DIR__ . '/../includes/FirmaYetkili.php';
 requireAuth();
@@ -103,6 +104,7 @@ $paneleGonderebilir = $grubaGonderebilir;
 
 // Operatör panelinden bilgi bulma: yalnız tüm firmaları gören ve SMS hesaplarına erişen kullanıcılar
 $panelBulabilir = $firmaScopeIds === null && !$sadeceKendiKayitlari && $smsErisimi && !empty($permissions['can_edit']);
+$panelEvrakAlabilir = $panelBulabilir && $belgeErisimi && !empty($belgePermissions['can_add']);
 
 /**
  * Verilen firma id kullanıcının kapsamında mı?
@@ -126,6 +128,15 @@ $firmaKapsamdaMi = function ($firmaId) use ($firmaScopeIds, $sadeceKendiKayitlar
     }
     return true;
 };
+
+/** Firmanın operatör panelinde aranacağı SMS hesabı */
+$panelHesabi = fn($firmaId) => $db->fetchOne("
+    SELECT TOP 1 h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
+    FROM SmsHesaplari h
+    INNER JOIN SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
+    WHERE h.sms_hesap_firma_id = ? AND h.sms_hesap_kullanici_adi <> ''
+    ORDER BY h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
+", [(int)$firmaId]);
 
 $siteAyarlari = $db->fetchOne("SELECT TOP 1 site_ayarlari_site_title FROM dbo.tanim_site_ayarlari ORDER BY site_ayarlari_id DESC");
 $siteTitle = $siteAyarlari['site_ayarlari_site_title'] ?? 'Örnek Yazılım Portal';
@@ -311,13 +322,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
-                $smsHesap = $db->fetchOne("
-                    SELECT TOP 1 h.sms_hesap_id, h.sms_hesap_kullanici_adi, h.sms_hesap_operator_id, o.sms_operator_adi
-                    FROM SmsHesaplari h
-                    INNER JOIN SmsOperatorleri o ON o.sms_operator_id = h.sms_hesap_operator_id
-                    WHERE h.sms_hesap_firma_id = ? AND h.sms_hesap_kullanici_adi <> ''
-                    ORDER BY h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
-                ", [$firmaid]);
+                $smsHesap = $panelHesabi($firmaid);
                 if (!$smsHesap) {
                     echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı yok, panelde aranamaz.']);
                     break;
@@ -352,6 +357,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'ilce_adi'      => $k['ilce_adi'],
                     'ilceler'       => $k['il_id'] ? FirmaAdres::ilceler($db, $k['il_id']) : [],
                 ]]);
+                break;
+
+            case 'panel_evrak_bul':
+            case 'panel_evrak_al':
+                // bul: panelde olup firmada olmayan evrakları listeler; al: seçilenleri indirip firmaya ekler
+                $firmaid = (int)($_POST['firma_id'] ?? 0);
+                if (!$panelEvrakAlabilir || !$firmaKapsamdaMi($firmaid) || !BelgeServis::kapsamdaMi($firmaScopeIds, $firmaid)) {
+                    echo json_encode(['success' => false, 'message' => 'Bu işlem için yetkiniz yok!']);
+                    break;
+                }
+                $smsHesap = $panelHesabi($firmaid);
+                $panel = $smsHesap ? SmsPanel::getir($smsHesap['sms_hesap_operator_id']) : null;
+                if (!$panel) {
+                    echo json_encode(['success' => false, 'message' => 'Firmanın SMS hesabı veya panel bağlantısı yok.']);
+                    break;
+                }
+                if ($action === 'panel_evrak_bul') {
+                    echo json_encode(PanelEvrak::eksikler($db, $panel, $smsHesap['sms_hesap_kullanici_adi'], $firmaid));
+                    break;
+                }
+                $secilen = array_filter((array)($_POST['belge_tipi_idleri'] ?? []), 'is_numeric');
+                echo json_encode($secilen
+                    ? PanelEvrak::al($db, $panel, $smsHesap['sms_hesap_kullanici_adi'], $firmaid, $secilen, $user['kullanici_id'])
+                    : ['success' => false, 'message' => 'Evrak seçilmedi.']);
                 break;
 
             case 'ust_firma_list':
@@ -1111,6 +1140,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 </button>
                             </div>
                             <div class="small mt-2" id="panelBulSonuc"></div>
+                            <div class="small mt-2" id="panelEvrakSonuc"></div>
                         </div>
                         <?php endif; ?>
 
@@ -1917,7 +1947,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('firmaModalLabel').textContent = 'Yeni Firma Ekle';
             panelAcilis++;
             $('#panelBulAlani').addClass('d-none');
-            $('#panelBulSonuc').empty();
+            $('#panelBulSonuc, #panelEvrakSonuc').empty();
             $('#btnPanelBul').prop('disabled', false).html(PANEL_BUL_METNI);
             $('#firmaForm .panelden').remove();
             $('#iptalDilekcesiMevcut').addClass('d-none');
@@ -2071,11 +2101,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Operatör panelindeki bilgilerle karşılaştırır: boş alanı doldurur, farklı olanı seçime bırakır.
         // Kaydet'e basılmadan kayıt yazılmaz
         const PANEL_BUL_METNI = '<i class="bi bi-search"></i> Eksikleri Panelden Bul';
+        const PANEL_EVRAK = <?= json_encode($panelEvrakAlabilir) ?>;
         let panelAcilis = 0;   // pencere başka firmayla açılırsa geç gelen yanıt uygulanmaz
 
         function panelBul() {
             const acilis = panelAcilis;
             const $btn = $('#btnPanelBul').prop('disabled', true).html('<span class="spinner-border spinner-border-sm"></span> Aranıyor...');
+            $('#panelEvrakSonuc').empty();
             $.ajax({
                 url: '', method: 'POST', dataType: 'json',
                 data: { action: 'panel_bul', firma_id: document.getElementById('firma_id').value },
@@ -2086,6 +2118,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         if (data.oturum_kapali) panelOturumAc(data.sms_hesap_id, () => { if (acilis === panelAcilis) panelBul(); });
                         return;
                     }
+                    if (PANEL_EVRAK) panelEvrakBul();
                     const p = data.data;
                     const farklar = [];
                     let dolan = 0;
@@ -2151,6 +2184,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             });
         }
 
+        // Panelde olup firmada olmayan evrakları listeler; seçilenler Kaydet'ten sonra indirilir
+        function panelEvrakBul() {
+            const acilis = panelAcilis;
+            const $alan = $('#panelEvrakSonuc').html('<span class="spinner-border spinner-border-sm"></span> Evraklara bakılıyor...');
+            const hata = mesaj => $alan.html(`<span class="text-danger"><i class="bi bi-x-circle"></i> Evraklar: ${escapeHtml(mesaj)}</span>`);
+            $.post('', { action: 'panel_evrak_bul', firma_id: $('#firma_id').val() }, r => {
+                if (acilis !== panelAcilis) return;
+                if (!r.success) return hata(r.message);
+                if (!r.evraklar.length) {
+                    $alan.html('<i class="bi bi-check-circle text-success"></i> Panelde bizde eksik olan evrak yok.');
+                    return;
+                }
+                $alan.html('<div class="fw-semibold mb-1">Panelde olup bizde olmayan evraklar (seçilenler Kaydet deyince eklenir):</div>'
+                    + r.evraklar.map(e => `<div class="form-check form-switch">
+                        <input class="form-check-input panel-evrak" type="checkbox" role="switch" id="panelEvrak${e.belge_tipi_id}" value="${e.belge_tipi_id}" ${e.engel ? 'disabled' : 'checked'}>
+                        <label class="form-check-label" for="panelEvrak${e.belge_tipi_id}">${escapeHtml(e.ad)}
+                            <span class="text-muted">${escapeHtml(e.uzanti.toUpperCase())}${e.boyut ? ', ' + belgeBoyutFormatla(e.boyut) : ''}</span>
+                            ${e.engel ? `<span class="text-danger">${escapeHtml(e.engel)}</span>` : ''}</label>
+                    </div>`).join(''));
+            }, 'json').fail(() => { if (acilis === panelAcilis) hata('Sunucuya ulaşılamadı'); });
+        }
+
+        // Firma kaydedildikten sonra çalışır; pencere kapalıdır, sonuç bildirimle gösterilir
+        function panelEvrakAl(firmaId, tipler) {
+            showToast(`${tipler.length} evrak panelden alınıyor...`, 'info');
+            $.post('', { action: 'panel_evrak_al', firma_id: firmaId, belge_tipi_idleri: tipler }, r => {
+                showToast(r.message, r.success ? 'success' : 'error');
+                if (r.alinamayan && r.alinamayan.length) showToast('Alınamayan: ' + r.alinamayan.join(' | '), 'warning');
+                if (r.success) loadFirmaList();
+            }, 'json').fail(() => showToast('Evraklar panelden alınamadı', 'error'));
+        }
+
         function yeniFirma() {
             resetForm();
             if (YETKILI_YETKI.ekle) yetkiliSatirEkle({}, null);
@@ -2163,6 +2228,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         function saveFirma() {
             const formData = new FormData(document.getElementById('firmaForm'));
             formData.append('action', 'save');
+            const evrakFirmaId = $('#firma_id').val();
+            const evraklar = $('.panel-evrak:checked').map((i, e) => e.value).get();
 
             $.ajax({
                 url: '',
@@ -2178,6 +2245,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         loadFirmaList();
                         loadStats();
                         loadFilterUstFirmalar();
+                        if (evraklar.length) panelEvrakAl(evrakFirmaId, evraklar);
                     } else {
                         showToast(data.message, 'error');
                     }

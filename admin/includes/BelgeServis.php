@@ -538,16 +538,105 @@ class BelgeServis {
     }
 
     /**
+     * Sunucuda elde edilen dosya içeriğini (ör. operatör panelinden inen evrak) firmaya yeni belge olarak ekler.
+     * Yüklemedeki format, boyut ve içerik kuralları geçerlidir. Yetki kontrolü çağırana aittir.
+     *
+     * @param array $belgeTipi tanim_BelgeTipleri satırı
+     * @param string $ad uzantısız dosya adı; uzantı içerikten belirlenir
+     * @return array ['success' => bool, 'message' => string]
+     */
+    public static function icerikKaydet($db, $firmaId, $belgeTipi, $ad, $icerik, $aciklama, $userId) {
+        if ((string)$icerik === '') {
+            return ['success' => false, 'message' => 'Dosya indirilemedi.'];
+        }
+
+        [$goreliKlasor, $fizikselKlasor] = BelgeHelper::klasorHazirla();
+        $gecici = $fizikselKlasor . DIRECTORY_SEPARATOR . BelgeHelper::dosyaAdiUret('tmp');
+        $hedef = null;
+        $id = null;
+        try {
+            if (file_put_contents($gecici, $icerik) !== strlen($icerik)) {
+                return ['success' => false, 'message' => 'Dosya sunucuya kaydedilemedi.'];
+            }
+            $format = $db->fetchOne("
+                SELECT TOP 1 dosya_formati_uzanti FROM dbo.tanim_DosyaFormatlari
+                WHERE dosya_formati_mime = ? AND dosya_formati_durum = 1
+                ORDER BY LEN(dosya_formati_uzanti)
+            ", [(string)BelgeHelper::mimeTipi($gecici)]);
+            if (!$format) {
+                return ['success' => false, 'message' => 'Dosya formatı tanınmadı.'];
+            }
+            $d = self::dosyaDogrula($db, $belgeTipi, [
+                'name'     => $ad . '.' . $format['dosya_formati_uzanti'],
+                'tmp_name' => $gecici,
+                'error'    => UPLOAD_ERR_OK,
+                'size'     => strlen($icerik),
+            ], false);
+            if (isset($d['hata'])) {
+                return ['success' => false, 'message' => $d['hata']];
+            }
+            $onay = $db->fetchOne("
+                SELECT TOP 1 onay_durumu_id FROM dbo.tanim_BelgeOnayDurumlari
+                WHERE onay_durumu_varsayilan = 1 AND onay_durumu_durum = 1
+                ORDER BY onay_durumu_sira_no
+            ");
+            if (!$onay) {
+                return ['success' => false, 'message' => 'Varsayılan onay durumu tanımlı değil!'];
+            }
+            // İndirme sürerken aynı tipte belge eklenmiş olabilir
+            if ($belgeTipi['belge_tipi_coklu_yukleme'] == 0 && $db->fetchOne("
+                SELECT TOP 1 firma_belge_id FROM dbo.Firma_Belgeleri
+                WHERE firma_id = ? AND belge_tipi_id = ? AND firma_belge_durum = 1
+            ", [(int)$firmaId, (int)$belgeTipi['belge_tipi_id']])) {
+                return ['success' => false, 'message' => 'Firmanın bu tipte aktif belgesi var.'];
+            }
+
+            $yeniAd = BelgeHelper::dosyaAdiUret($d['uzanti']);
+            if (!rename($gecici, $fizikselKlasor . DIRECTORY_SEPARATOR . $yeniAd)) {
+                return ['success' => false, 'message' => 'Dosya sunucuya kaydedilemedi.'];
+            }
+            $hedef = $goreliKlasor . '/' . $yeniAd;
+
+            $id = $db->insert('dbo.Firma_Belgeleri', [
+                'firma_id'                           => (int)$firmaId,
+                'belge_tipi_id'                      => (int)$belgeTipi['belge_tipi_id'],
+                'firma_belge_aciklama'               => $aciklama,
+                'firma_belge_dosya_adi'              => mb_substr($d['ad'], 0, 255),
+                'firma_belge_dosya_yolu'             => $hedef,
+                'firma_belge_dosya_uzanti'           => $d['uzanti'],
+                'firma_belge_dosya_mime'             => $d['mime'],
+                'firma_belge_dosya_boyut'            => $d['boyut'],
+                'firma_belge_dosya_hash'             => hash('sha256', $icerik),
+                'firma_belge_onay_durumu_id'         => (int)$onay['onay_durumu_id'],
+                'firma_belge_durum'                  => 1,
+                'firma_belge_olusturan_kullanici_id' => (int)$userId,
+                'firma_belge_olusturma_tarihi'       => date('Y-m-d H:i:s'),
+            ]);
+            return $id
+                ? ['success' => true, 'message' => 'Belge eklendi.']
+                : ['success' => false, 'message' => 'Kaydedilemedi.'];
+        } finally {
+            if (is_file($gecici)) {
+                @unlink($gecici);
+            }
+            if ($hedef !== null && !$id) {
+                BelgeHelper::dosyaSil($hedef);
+            }
+        }
+    }
+
+    /**
      * Tek dosyayı belge tipi kurallarına göre doğrular
      *
+     * @param bool $yukleme false ise dosya formdan değil sunucudan gelir
      * @return array ['hata' => string] veya dosya bilgileri
      */
-    private static function dosyaDogrula($db, $belgeTipi, $dosya) {
+    private static function dosyaDogrula($db, $belgeTipi, $dosya, $yukleme = true) {
         if ($dosya['error'] !== UPLOAD_ERR_OK) {
             return ['hata' => BelgeHelper::yuklemeHatasi($dosya['error'])];
         }
 
-        if (!is_uploaded_file($dosya['tmp_name'])) {
+        if ($yukleme && !is_uploaded_file($dosya['tmp_name'])) {
             return ['hata' => 'Geçersiz dosya yüklemesi!'];
         }
 

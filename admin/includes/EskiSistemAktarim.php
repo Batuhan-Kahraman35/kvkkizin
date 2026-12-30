@@ -15,6 +15,7 @@
 require_once __DIR__ . '/TelefonHelper.php';
 require_once __DIR__ . '/EvrakSetServis.php';
 require_once __DIR__ . '/SmsPanel.php';
+require_once __DIR__ . '/PanelEvrak.php';
 require_once __DIR__ . '/../../includes/FormYerTutucu.php';
 
 class EskiSistemAktarim
@@ -678,11 +679,8 @@ class EskiSistemAktarim
         return $r ? trim($r['firma_adi']) : null;
     }
 
-    /**
-     * Eski SMS hesabının kullanıcı adıyla operatör panelinden firma ve yetkili bilgisi. Kayıt yazmaz.
-     * Yetkilinin TC'si ve telefonu yalnız adı birebir aynı olan kullanıcıya önerilir.
-     */
-    public function panelBilgi($smsId)
+    /** Eski SMS hesabının operatör panelindeki karşılığı: ['co_id', 'kullanici_adi', 'operator_adi', 'panel'] */
+    private function panelHesabi($smsId)
     {
         $s = $this->my("SELECT sms_coid, sms_username, sms_panel FROM sms WHERE sms_id = ?", [(int)$smsId])[0] ?? null;
         $kullaniciAdi = trim((string)($s['sms_username'] ?? ''));
@@ -694,9 +692,50 @@ class EskiSistemAktarim
         if (!$panel) {
             throw new Exception($operator['operator_adi'] . ' için panel bağlantısı tanımlı değil.');
         }
-        $sonuc = SmsPanel::firmaKarti($panel, $kullaniciAdi);
+        return ['co_id' => (int)$s['sms_coid'], 'kullanici_adi' => $kullaniciAdi, 'operator_adi' => $operator['operator_adi'], 'panel' => $panel];
+    }
+
+    /**
+     * Panelde olup hedef firmada bulunmayan evraklar. Kayıt yazmaz, dosya indirmez.
+     *
+     * @param int $secilenFirmaId önizlemede seçilen mevcut firma (0 = yeni firma); firma taşındıysa eşlemedeki firma geçerlidir
+     */
+    public function panelEvraklari($smsId, $secilenFirmaId)
+    {
+        $h = $this->panelHesabi($smsId);
+        $hedef = $this->eslemeler('companies', [$h['co_id']])[$h['co_id']]['hedef_id'] ?? (int)$secilenFirmaId;
+        $sonuc = PanelEvrak::eksikler($this->db, $h['panel'], $h['kullanici_adi'], $hedef);
         if (!$sonuc['success']) {
-            throw new Exception($operator['operator_adi'] . ': ' . $sonuc['message']);
+            throw new Exception($h['operator_adi'] . ': ' . $sonuc['message']);
+        }
+        return ['co_id' => $h['co_id'], 'evraklar' => $sonuc['evraklar']];
+    }
+
+    /** Seçilen evrakları panelden indirip taşınmış firmanın belgelerine ekler */
+    public function panelEvrakAl($smsId, array $belgeTipiIdleri)
+    {
+        $h = $this->panelHesabi($smsId);
+        $hedef = $this->eslemeler('companies', [$h['co_id']])[$h['co_id']]['hedef_id'] ?? 0;
+        if (!$hedef) {
+            throw new Exception('Bağlı olduğu firma taşınmadı');
+        }
+        $sonuc = PanelEvrak::al($this->db, $h['panel'], $h['kullanici_adi'], $hedef, $belgeTipiIdleri, $this->kullaniciId);
+        if (!isset($sonuc['eklenen'])) {
+            throw new Exception($h['operator_adi'] . ': ' . $sonuc['message']);
+        }
+        return ['firma_id' => $hedef, 'eklenen' => $sonuc['eklenen'], 'alinamayan' => $sonuc['alinamayan']];
+    }
+
+    /**
+     * Eski SMS hesabının kullanıcı adıyla operatör panelinden firma ve yetkili bilgisi. Kayıt yazmaz.
+     * Yetkilinin TC'si ve telefonu yalnız adı birebir aynı olan kullanıcıya önerilir.
+     */
+    public function panelBilgi($smsId)
+    {
+        $h = $this->panelHesabi($smsId);
+        $sonuc = SmsPanel::firmaKarti($h['panel'], $h['kullanici_adi']);
+        if (!$sonuc['success']) {
+            throw new Exception($h['operator_adi'] . ': ' . $sonuc['message']);
         }
         $p = $sonuc['kart'];
 
@@ -704,7 +743,7 @@ class EskiSistemAktarim
         $yetkili = self::adNormal($p['yetkili_ad']);
         if ($yetkili !== '') {
             foreach ($this->my("SELECT u.u_id, u.u_name, u.u_phone FROM user_companies b INNER JOIN users u ON u.u_id = b.uco_uid
-                                WHERE b.uco_coid = ?", [(int)$s['sms_coid']]) as $u) {
+                                WHERE b.uco_coid = ?", [$h['co_id']]) as $u) {
                 if (self::adNormal($u['u_name']) === $yetkili) {
                     $kullanicilar[] = [
                         'u_id'    => (int)$u['u_id'],
@@ -716,7 +755,7 @@ class EskiSistemAktarim
         }
 
         return [
-            'co_id'        => (int)$s['sms_coid'],
+            'co_id'        => $h['co_id'],
             'unvan'        => $p['unvan'],
             'yetkili_ad'   => $p['yetkili_ad'],
             'alanlar'      => [

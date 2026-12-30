@@ -22,6 +22,10 @@ if (!$pagePermissions['has_access'] || (int)$user['departman_id'] !== 1) {
     PageAuth::accessDenied('Eski sistem aktarımı yalnız Bilgi İşlem yetkisiyle kullanılabilir.');
 }
 
+// Panel evrakları Firma Belgeleri'ne eklenir, o sayfanın ekleme yetkisi de gerekir
+$belgePermissions = PageAuth::checkPagePermissions($user['kullanici_id'], $user['departman_id'], 'firma-belgeleri.php');
+$evrakAlabilir = !empty($pagePermissions['can_add']) && !empty($belgePermissions['has_access']) && !empty($belgePermissions['can_add']);
+
 $pageinfo = $db->fetchOne("
     SELECT s.sayfalar_sayfa_adi, s.sayfalar_aciklama, m.menuler_menu_adi AS menu_adi
     FROM Menu_Sayfalar s
@@ -75,6 +79,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     throw new Exception('Ekleme yetkiniz bulunmamaktadır.');
                 }
                 echo json_encode(['success' => true, 'data' => $aktarim->panelBilgi((int)($_POST['sms_id'] ?? 0))]);
+                break;
+
+            case 'panel_evrak_bul':
+            case 'panel_evrak_al':
+                if (!$evrakAlabilir) {
+                    throw new Exception('Belge ekleme yetkiniz bulunmamaktadır.');
+                }
+                $smsId = (int)($_POST['sms_id'] ?? 0);
+                echo json_encode(['success' => true, 'data' => $action === 'panel_evrak_bul'
+                    ? $aktarim->panelEvraklari($smsId, (int)($_POST['hedef_firma_id'] ?? 0))
+                    : $aktarim->panelEvrakAl($smsId, (array)($_POST['belge_tipi_idleri'] ?? []))]);
                 break;
 
             case 'aktar_yapi':
@@ -326,6 +341,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             </table>
                         </div>
 
+                        <?php if ($evrakAlabilir): ?>
+                        <!-- Firma Belgeleri -->
+                        <div class="d-flex justify-content-between align-items-center">
+                            <h6 class="fw-bold mb-0"><i class="bi bi-file-earmark-text"></i> Firma Belgeleri <span class="badge text-bg-secondary" id="evrakSayi">0</span></h6>
+                            <div class="form-check form-switch mb-0">
+                                <input class="form-check-input" type="checkbox" role="switch" id="evrakTumu" value="1" checked>
+                                <label class="form-check-label" for="evrakTumu">Tümünü seç</label>
+                            </div>
+                        </div>
+                        <div class="table-responsive mt-2 mb-3">
+                            <table class="table table-sm table-bordered onizleme-tablo" id="tblEvraklar">
+                                <thead class="table-light">
+                                    <tr><th class="text-center" style="width:60px">Seç</th><th>Firma</th><th>Belge</th><th>Dosya</th><th>Hedef</th></tr>
+                                </thead>
+                                <tbody></tbody>
+                            </table>
+                        </div>
+                        <?php endif; ?>
+
                         <!-- Kullanıcılar -->
                         <div class="d-flex justify-content-between align-items-center">
                             <h6 class="fw-bold mb-0"><i class="bi bi-people"></i> Kullanıcılar <span class="badge text-bg-secondary" id="kulSayi">0</span></h6>
@@ -420,7 +454,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         let currentfilters = {};
         let onizleme = null;     // son önizleme verisi
         let aktarimSuruyor = false;
+        let evraklar = null;      // panelden bulunan evraklar: [{ s: SMS hesabı, liste, hata }]
         const SONUC = <?= json_encode($aktarimSonuclari, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
+        const EVRAK_ALABILIR = <?= json_encode($evrakAlabilir) ?>;
         const sonucEtiket = kod => SONUC[kod] || { adi: kod, renk: 'secondary' };
 
         const esc = s => $('<span>').text(s == null ? '' : String(s)).html();
@@ -557,6 +593,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <td>${s.operator_adi ? esc(s.operator_adi) : '<span class="text-muted">-</span>'}</td>
                     <td>${hedef}</td></tr>`;
             }).join('') : '<tr><td colspan="7" class="text-center text-muted">Bu firmalara ait SMS hesabı yok</td></tr>');
+
+            evraklar = [];
+            evrakGoster();
 
             // Kullanıcılar
             const depSecenek = d.departmanlar.map(x => `<option value="${x.departman_id}">${esc(x.departman_adi)}</option>`).join('');
@@ -702,6 +741,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 return;
             }
             const $btn = $('#btnPanelBul'), eski = $btn.html(), satirlar = [];
+            evraklar = [];
             $('#btnPanelBul, #btnTasi').prop('disabled', true);
             for (let i = 0; i < hesaplar.length; i++) {
                 const s = hesaplar[i];
@@ -715,9 +755,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (onizleme !== d) break;   // pencere kapatılıp başka firma açıldı
                 satirlar.push(r.success ? panelUygula(s, r.data)
                     : `<div class="text-danger"><i class="bi bi-x-circle"></i> <b>${esc(s.kullanici_adi)}</b>: ${esc(r.message)}</div>`);
+                if (EVRAK_ALABILIR && r.success) {
+                    $btn.html(`<span class="spinner-border spinner-border-sm"></span> Evraklara bakılıyor ${i + 1} / ${hesaplar.length}`);
+                    const e = await evrakBul(s);
+                    if (onizleme !== d) break;
+                    evraklar.push(e);
+                }
             }
             $btn.html(eski);
             if (onizleme !== d) return;
+            evrakGoster();
             $('#btnPanelBul, #btnTasi').prop('disabled', false);
             $('#panelBulSonuc').html(satirlar.join('')).removeClass('d-none');
             epostaEsitle();
@@ -762,6 +809,70 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 + (notlar.length ? `<span class="text-warning"> · ${esc(notlar.join(' · '))}</span>` : '') + '</div>';
         }
 
+        /* ---------------- Firma belgeleri (panel evrakları) ---------------- */
+
+        const evrakHedefi = co => parseInt($(`#tblFirmalar select.hedef-firma[data-co="${co}"]`).val(), 10) || 0;
+
+        async function evrakBul(s) {
+            try {
+                const r = await $.post('', { action: 'panel_evrak_bul', sms_id: s.sms_id, hedef_firma_id: evrakHedefi(s.co_id) }, null, 'json');
+                return r.success ? { s, liste: r.data.evraklar } : { s, liste: [], hata: r.message };
+            } catch (e) {
+                return { s, liste: [], hata: 'Sunucu hatası' };
+            }
+        }
+
+        function evrakGoster() {
+            if (!EVRAK_ALABILIR) return;
+            const satir = metin => `<tr><td colspan="5" class="text-center text-muted">${metin}</td></tr>`;
+            $('#evrakSayi').text(evraklar.reduce((t, e) => t + e.liste.length, 0));
+            $('#evrakTumu').prop('checked', true);
+            $('#tblEvraklar tbody').html(evraklar.length ? evraklar.map(e => e.liste.length ? e.liste.map(b => `<tr>
+                    <td><div class="form-check form-switch d-flex justify-content-center">
+                        <input class="form-check-input sec-evrak" type="checkbox" role="switch" value="${b.belge_tipi_id}" data-sms="${e.s.sms_id}" ${b.engel ? 'disabled' : 'checked'}>
+                        <label class="form-check-label"></label></div></td>
+                    <td>${esc(e.s.firma_adi)}</td>
+                    <td>${esc(b.ad)}</td>
+                    <td><small>${esc(b.uzanti.toUpperCase())}${b.boyut ? ' · ' + (b.boyut / 1048576).toLocaleString('tr-TR', { maximumFractionDigits: 2 }) + ' MB' : ''}</small></td>
+                    <td>${b.engel ? `<span class="badge text-bg-warning">Alınamaz</span> <small>${esc(b.engel)}</small>` : '<span class="badge text-bg-light border">Yeni eklenecek</span>'}</td></tr>`).join('')
+                : satir(`${esc(e.s.firma_adi)}: ` + (e.hata ? `<span class="text-danger">${esc(e.hata)}</span>` : 'panelde eksik evrak yok'))).join('')
+                : satir('Panel evrakları <b>Eksikleri Panelden Bul</b> ile listelenir'));
+        }
+
+        // Hedef firma değişince o firmanın eksik evrak listesi geçersiz olur
+        function evrakHedefDegisti(co) {
+            const e = evraklar && evraklar.find(x => x.s.co_id === co);
+            if (!e) return;
+            e.liste = [];
+            e.hata = 'Hedef firma değişti, Eksikleri Panelden Bul ile yeniden arayın';
+            evrakGoster();
+        }
+
+        // Seçili evraklar SMS hesabına göre gruplu: [{ e, tipler: [belge_tipi_id] }]
+        function seciliEvraklar() {
+            return (evraklar || []).map(e => ({ e, tipler: $(`.sec-evrak[data-sms="${e.s.sms_id}"]:checked:not(:disabled)`).map((_, el) => Number(el.value)).get() }))
+                .filter(x => x.tipler.length);
+        }
+
+        async function evraklariTasi(kuyruk) {
+            for (const { e, tipler } of kuyruk) {
+                const adlar = e.liste.filter(b => tipler.includes(b.belge_tipi_id)).map(b => b.ad);
+                const satir = (ad, kod, mesaj, hedef) => ({ tur: 'Belge', kaynak_id: '-', ad: `${e.s.firma_adi} - ${ad}`,
+                    sonuc_adi: sonucEtiket(kod).adi, sonuc_renk: sonucEtiket(kod).renk, mesaj, hedef_id: hedef });
+                try {
+                    const r = await $.post('', { action: 'panel_evrak_al', sms_id: e.s.sms_id, belge_tipi_idleri: tipler }, null, 'json');
+                    if (!r.success) throw new Error(r.message);
+                    raporEkle(adlar.map(ad => {
+                        if (r.data.eklenen.includes(ad)) return satir(ad, 'eklendi', 'Panelden alındı, onay bekliyor', r.data.firma_id);
+                        const neden = r.data.alinamayan.find(m => m.startsWith(ad + ': '));
+                        return satir(ad, 'atlandi', neden ? neden.substring(ad.length + 2) : 'Firmada bu türde aktif belge var veya panelde bulunamadı');
+                    }));
+                } catch (h) {
+                    raporEkle([satir(adlar.join(', '), 'hata', h.message || 'Sunucu hatası')]);
+                }
+            }
+        }
+
         /* ---------------- Taşıma ---------------- */
 
         function seciliDegerler(sinif) {
@@ -791,6 +902,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             const firmalar = seciliDegerler('sec-firma');
             const formlar = seciliDegerler('sec-form');
             const smsler = seciliDegerler('sec-sms');
+            const evrakKuyrugu = seciliEvraklar();
+            const evrakAdedi = evrakKuyrugu.reduce((t, x) => t + x.tipler.length, 0);
             // Seçili firmaların hedefi: 0 = yeni firma, >0 = mevcut firmaya eşle
             const firmaHedef = {};
             $('#tblFirmalar select.hedef-firma').each((_, el) => { firmaHedef[$(el).data('co')] = parseInt(el.value, 10) || 0; });
@@ -806,14 +919,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     telefon: $(tr).data('panelTelefon') || ''
                 })).get();
 
-            if (!firmalar.length && !kullanicilar.length && !formlar.length && !smsler.length) {
+            if (!firmalar.length && !kullanicilar.length && !formlar.length && !smsler.length && !evrakAdedi) {
                 showToast('Taşınacak kayıt seçilmedi', 'warning');
                 return;
             }
             const epostasiz = kullanicilar.filter(k => !k.email).length;
             const basvuruTasi = $('#basvuruTasi').is(':checked');
 
-            const metin = `${firmalar.length} firma, ${smsler.length} SMS hesabı, ${kullanicilar.length} kullanıcı, ${formlar.length} form` +
+            const metin = `${firmalar.length} firma, ${smsler.length} SMS hesabı, ${evrakAdedi} belge, ${kullanicilar.length} kullanıcı, ${formlar.length} form` +
                 (basvuruTasi ? ' ve formların onaylayanları' : '') + ' taşınacak.' +
                 (eslenen ? `<br><span class="text-info">${eslenen} firma yeni açılmayacak, seçilen mevcut firmaya eşlenecek.</span>` : '') +
                 (epostasiz ? `<br><span class="text-info">${epostasiz} kullanıcının e-postası boş; kullanıcı adından otomatik üretilecek.</span>` : '');
@@ -839,7 +952,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     firma_hedef: JSON.stringify(firmaHedef),
                     yer_tutucu: JSON.stringify(yerTutucu),
                     kullanicilar: JSON.stringify(kullanicilar)
-                }, r => {
+                }, async r => {
                     if (!r.success) {
                         showToast(r.message || 'Aktarım başarısız, hiçbir kayıt yazılmadı', 'error');
                         kilitle(false);
@@ -851,6 +964,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         const f = onizleme.formlar.find(x => x.form_id === Number(s.kaynak_id));
                         if (f) f.hedef_id = s.hedef_id;
                     });
+                    await evraklariTasi(evrakKuyrugu);
                     const kuyruk = basvuruTasi
                         ? onizleme.formlar.filter(f => seciliForm.has(f.form_id) && r.data.basvuru_formlari.includes(f.form_id)
                                                        && f.basvuru_toplam > f.basvuru_tasinan)
@@ -935,12 +1049,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $('#kulTumu').on('change', function () { $('.sec-kul:not(:disabled)').prop('checked', this.checked); epostaEsitle(); });
             $('#formTumu').on('change', function () { $('.sec-form:not(:disabled)').prop('checked', this.checked); });
-            $('#tblFirmalar').on('change', 'select.hedef-firma', function () { ytHedefGuncelle(this); epostaEsitle(); });
+            $('#tblFirmalar').on('change', 'select.hedef-firma', function () { ytHedefGuncelle(this); epostaEsitle(); evrakHedefDegisti($(this).data('co')); });
             $('#tblFirmalar').on('input', '.yt-alan[data-kod="firma_email"]', epostaEsitle);
             $('#tblKullanicilar').on('change', '.sec-kul', epostaEsitle);
             // Elle yazılan adres korunur; alan boşaltılırsa yeniden otomatik olur
             $('#tblKullanicilar').on('change', '.eposta[data-otomatik]', function () { $(this).data('elle', this.value.trim() !== ''); epostaEsitle(); });
             $('#smsTumu').on('change', function () { $('.sec-sms:not(:disabled)').prop('checked', this.checked); });
+            $('#evrakTumu').on('change', function () { $('.sec-evrak:not(:disabled)').prop('checked', this.checked); });
             $('#btnTasi').on('click', tasi);
             $('#btnPanelBul').on('click', panelBul);
 
