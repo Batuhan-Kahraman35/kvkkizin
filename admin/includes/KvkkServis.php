@@ -33,6 +33,7 @@ class KvkkServis {
         'risk_seviyesi'   => ['adi' => 'Risk Seviyesi',       'ust' => null,              'sektor' => false, 'ozel' => false, 'sistem' => true],
         'risk_durumu'     => ['adi' => 'Risk Durumu',         'ust' => null,              'sektor' => false, 'ozel' => false, 'sistem' => true],
         'alici_rolu'      => ['adi' => 'Alıcı Rolü',          'ust' => null,              'sektor' => false, 'ozel' => false, 'sistem' => true],
+        'verbis_durumu'   => ['adi' => 'VERBİS Durumu',       'ust' => null,              'sektor' => false, 'ozel' => false, 'sistem' => true],
     ];
 
     public static function tip($tip) {

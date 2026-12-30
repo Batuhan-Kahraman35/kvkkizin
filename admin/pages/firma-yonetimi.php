@@ -14,6 +14,7 @@ require_once __DIR__ . '/../includes/SmsPanelGonderim.php';
 require_once __DIR__ . '/../includes/PanelEvrak.php';
 require_once __DIR__ . '/../includes/FirmaAdres.php';
 require_once __DIR__ . '/../includes/FirmaYetkili.php';
+require_once __DIR__ . '/../includes/VerbisServis.php';
 requireAuth();
 
 $user = Auth::user();
@@ -105,6 +106,10 @@ $paneleGonderebilir = $grubaGonderebilir;
 // Operatör panelinden bilgi bulma: yalnız tüm firmaları gören ve SMS hesaplarına erişen kullanıcılar
 $panelBulabilir = $firmaScopeIds === null && !$sadeceKendiKayitlari && $smsErisimi && !empty($permissions['can_edit']);
 $panelEvrakAlabilir = $panelBulabilir && $belgeErisimi && !empty($belgePermissions['can_add']);
+
+// VERBİS takibi: yalnız tüm firmaları gören kullanıcılar; kontrol kaydı düzenleme yetkisi ister
+$verbisErisimi = $firmaScopeIds === null && !$sadeceKendiKayitlari;
+$verbisDurumlari = $verbisErisimi ? VerbisServis::durumlar($db) : [];
 
 /**
  * Verilen firma id kullanıcının kapsamında mı?
@@ -209,6 +214,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $params = array_merge($params, $asamaParams);
                 }
 
+                // VERBİS filtresi
+                $verbis = $_POST['verbis'] ?? '';
+                if ($verbis !== '' && $verbisErisimi) {
+                    [$verbisSql, $verbisParams] = VerbisServis::filtreSql($verbis);
+                    $whereConditions[] = $verbisSql;
+                    $params = array_merge($params, $verbisParams);
+                }
+                $verbisKolon = $verbisErisimi ? VerbisServis::KOLON_SQL . ',' : '';
+                $verbisApply = $verbisErisimi ? VerbisServis::sonKontrolSql() : '';
+
                 $whereClause = implode(" AND ", $whereConditions);
                 $belgeOzetSql = BelgeServis::firmaOzetSql();
 
@@ -236,6 +251,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         (SELECT CONVERT(VARCHAR(19), MAX(sh.sms_hesap_kredi_tarihi), 120) FROM SmsHesaplari sh WHERE sh.sms_hesap_firma_id = f.firma_id AND sh.Durum = 1) as sms_kredi_tarihi,
                         $belgeOzetSql,
                         akt.*,
+                        $verbisKolon
                         CONVERT(VARCHAR(19), f.firma_olusturma_tarihi, 120) as firma_olusturma_tarihi,
                         ko.kullanici_ad + ' ' + ko.kullanici_soyad as olusturan_kullanici,
                         CONVERT(VARCHAR(19), f.firma_guncelleme_tarihi, 120) as firma_guncelleme_tarihi
@@ -250,6 +266,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         WHERE h.sms_hesap_firma_id = f.firma_id
                         ORDER BY CASE WHEN " . SmsAktivasyon::SURECTE_SQL . " THEN 0 ELSE 1 END, h.Durum DESC, h.sms_hesap_varsayilan DESC, h.sms_hesap_id
                     ) akt
+                    $verbisApply
                     WHERE $whereClause
                     ORDER BY f.firma_adi
                 ", $params);
@@ -760,13 +777,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     break;
                 }
 
-                // Adres kaydı firmaya bağlıdır, birlikte silinir
+                // Adres ve VERBİS kontrol kayıtları firmaya bağlıdır, birlikte silinir
                 $conn = $db->getConnection();
                 if (!sqlsrv_begin_transaction($conn)) {
                     throw new Exception('İşlem başlatılamadı');
                 }
                 try {
                     $db->delete('dbo.Firma_Adresleri', ['firma_id' => $firmaid]);
+                    $db->delete('dbo.Firma_VerbisKontrolleri', ['firma_id' => $firmaid]);
                     $result = $db->delete('Firmalar', ['firma_id' => $firmaid]);
                     if (!sqlsrv_commit($conn)) {
                         throw new Exception('İşlem tamamlanamadı');
@@ -797,6 +815,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'alt'    => $db->fetchOne("SELECT count(*) as count FROM Firmalar WHERE $statsWhere AND firma_ust_firma_id IS NOT NULL", $statsParams)['count'] ?? 0
                 ];
                 echo json_encode(['success' => true, 'data' => $stats]);
+                break;
+
+            case 'verbis_getir':
+            case 'verbis_kaydet':
+                if (!$verbisErisimi || ($action === 'verbis_kaydet' && !$permissions['can_edit'])) {
+                    echo json_encode(['success' => false, 'message' => 'VERBİS işlemi yetkiniz yok!']);
+                    break;
+                }
+                $verbisFirmaId = (int)($_POST['firma_id'] ?? 0);
+                echo json_encode($action === 'verbis_getir'
+                    ? VerbisServis::getir($db, $verbisFirmaId)
+                    : VerbisServis::kaydet($db, $verbisFirmaId, $_POST, $user['kullanici_id']));
                 break;
 
             // ---------------------------------------------------------------
@@ -1033,6 +1063,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     </div>
                                     <?php endif; ?>
                                     <?php endif; ?>
+                                    <?php if ($verbisErisimi): ?>
+                                    <div class="col-md-3">
+                                        <label class="form-label">VERBİS</label>
+                                        <select class="form-select select2-filter" name="verbis" id="filter_verbis">
+                                            <option value="">Tümü</option>
+                                            <option value="yok">Kontrol edilmedi</option>
+                                            <option value="zamani">Kontrol zamanı gelenler</option>
+                                            <?php foreach ($verbisDurumlari as $v): ?>
+                                            <option value="<?= (int)$v['id'] ?>"><?= htmlspecialchars($v['adi']) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <?php endif; ?>
                                     <div class="col-md-12">
                                         <button type="submit" class="btn btn-primary">
                                             <i class="bi bi-search"></i> Filtrele
@@ -1072,6 +1115,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                         <th>Kullanıcı</th>
                                         <?php if ($belgeErisimi): ?>
                                         <th>Belgeler</th>
+                                        <?php endif; ?>
+                                        <?php if ($verbisErisimi): ?>
+                                        <th>VERBİS</th>
                                         <?php endif; ?>
                                         <th>Durum</th>
                                         <th>İşlemler</th>
@@ -1352,6 +1398,66 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </div>
     </div>
 
+    <?php if ($verbisErisimi): ?>
+    <!-- VERBİS Kontrol Modal -->
+    <div class="modal fade" id="verbisModal" tabindex="-1" aria-labelledby="verbisModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="verbisModalLabel"><i class="bi bi-shield-check"></i> VERBİS Kontrolü</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Kapat"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="mb-3">
+                        <div><strong>Aranacak unvan:</strong> <span id="verbis_unvan"></span></div>
+                        <div><strong>Kayıtlı VERBİS ID:</strong> <span id="verbis_id" class="font-monospace"></span></div>
+                    </div>
+                    <?php if ($permissions['can_edit']): ?>
+                    <form id="verbisForm" class="border rounded p-3 mb-3">
+                        <button type="button" class="btn btn-outline-primary btn-sm mb-2" id="btnVerbisAra">
+                            <i class="bi bi-box-arrow-up-right"></i> VERBİS'te Ara
+                        </button>
+                        <div class="form-text mt-0 mb-3">Unvan kopyalanır ve sorgu sayfası açılır. Unvanı yapıştırıp resimdeki karakterleri girin, firmayı bulunca büyüteçle detayını açın.</div>
+                        <div class="row g-3">
+                            <div class="col-md-4">
+                                <label for="verbis_durum_id" class="form-label">Sonuç <span class="text-danger">*</span></label>
+                                <select class="form-select" id="verbis_durum_id" name="verbis_durum_id">
+                                    <option value=""></option>
+                                    <?php foreach ($verbisDurumlari as $v): ?>
+                                    <option value="<?= (int)$v['id'] ?>" data-kod="<?= htmlspecialchars($v['kod']) ?>"><?= htmlspecialchars($v['adi']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                            <div class="col-md-8" id="verbis_adres_alani">
+                                <label for="verbis_adres" class="form-label">Detay sayfasının adresi <span class="text-danger">*</span></label>
+                                <input type="text" class="form-control" id="verbis_adres" name="verbis_adres" autocomplete="off" placeholder="<?= VerbisServis::SORGU_ADRESI ?>/detay-...">
+                            </div>
+                            <div class="col-12">
+                                <label for="verbis_aciklama" class="form-label">Açıklama</label>
+                                <input type="text" class="form-control" id="verbis_aciklama" name="verbis_aciklama" maxlength="<?= VerbisServis::ACIKLAMA_UZUNLUK ?>">
+                            </div>
+                            <div class="col-12">
+                                <button type="submit" class="btn btn-primary" id="btnVerbisKaydet"><i class="bi bi-check-circle"></i> Kontrolü Kaydet</button>
+                            </div>
+                        </div>
+                    </form>
+                    <?php endif; ?>
+                    <h6>Geçmiş Kontroller</h6>
+                    <div class="table-responsive">
+                        <table class="table table-bordered table-sm mb-0">
+                            <thead><tr><th>Tarih</th><th>Sonuç</th><th>Açıklama</th><th>Kontrol Eden</th></tr></thead>
+                            <tbody id="verbisGecmis"></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal"><i class="bi bi-x-circle"></i> Kapat</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <?php if ($belgeErisimi): ?>
     <!-- Firma Belgeleri Modal -->
     <div class="modal fade" id="belgeModal" tabindex="-1" aria-labelledby="belgeModalLabel" aria-hidden="true">
@@ -1552,6 +1658,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             canViewPersonel: <?= $personelErisimi ? 'true' : 'false' ?>,
             canViewBelge: <?= $belgeErisimi ? 'true' : 'false' ?>,
             canViewSms: <?= $smsErisimi ? 'true' : 'false' ?>,
+            canViewVerbis: <?= $verbisErisimi ? 'true' : 'false' ?>,
             smsEkle: <?= $smsEkleyebilir ? 'true' : 'false' ?>,
             formErisimi: <?= $formErisimi ? 'true' : 'false' ?>,
             evrakErisimi: <?= $evrakErisimi ? 'true' : 'false' ?>,
@@ -1600,8 +1707,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 initComplete: aramaKur,
                 order: [[0, 'asc']],
                 columnDefs: [
-                    // Belgeler ve İşlemler sıralanmaz; Aktivasyon kolonu varsa numaralar bir kayar
-                    { orderable: false, targets: (permissions.canViewBelge ? [5, 7] : [6]).map(i => permissions.canViewSms ? i + 1 : i) }
+                    // Belgeler ve İşlemler (son kolon) sıralanmaz; Aktivasyon kolonu varsa Belgeler bir kayar
+                    { orderable: false, targets: (permissions.canViewBelge ? [permissions.canViewSms ? 6 : 5] : []).concat(-1) }
                 ],
                 pageLength: 25,
                 lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, "Tümü"]]
@@ -1688,7 +1795,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     tip: $('#filter_tip').val(),
                     status: $('#filter_status').val(),
                     belge_durumu: $('#filter_belge_durumu').val(),
-                    asama: $('#filter_asama').val()
+                    asama: $('#filter_asama').val(),
+                    verbis: $('#filter_verbis').val()
                 };
 
                 Object.keys(currentfilters).forEach(key => {
@@ -1712,7 +1820,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Alt firma hücresinden: üst firma filtresini bu firmaya ayarla
         function altFirmalariGoster(firmaId) {
             $('#filter_ust_firma_id').val(String(firmaId)).trigger('change.select2');
-            $('#filter_tip, #filter_search, #filter_status, #filter_belge_durumu, #filter_asama').val('').trigger('change.select2');
+            $('#filter_tip, #filter_search, #filter_status, #filter_belge_durumu, #filter_asama, #filter_verbis').val('').trigger('change.select2');
             $('#filterCard').collapse('show');
 
             currentfilters = { ust_firma_id: String(firmaId) };
@@ -1913,6 +2021,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     satir.push(belgeHucre);
                 }
 
+                if (permissions.canViewVerbis) {
+                    satir.push(verbisHucre(firma));
+                }
+
                 satir.push(durumBadge, islemler);
                 // Tabloda görünmeyen veya kısaltılan ama aranabilen bilgiler
                 satir.aramaMetni = aramaSade([firma.firma_ticari_unvan, firma.firma_vkn_tc, firma.firma_email, firma.firma_telefon, firma.arama_ek].filter(Boolean).join(' | '));
@@ -1921,6 +2033,90 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             dataTable.draw();
         }
+
+        // VERBİS kontrolü
+        const VERBIS_RENK = { kayitli: 'success', kayitli_degil: 'danger', istisna: 'info' };
+        let verbisModal, verbisFirma = null;
+        const tarihTr = t => t.replace(/^(\d{4})-(\d{2})-(\d{2})/, '$3.$2.$1');
+        const verbisRozet = (kod, adi) => `<span class="badge text-bg-${VERBIS_RENK[kod] || 'secondary'}">${escapeHtml(adi)}</span>`;
+
+        function verbisHucre(firma) {
+            let hucre = '<span class="badge text-bg-secondary">Kontrol edilmedi</span>';
+            if (firma.verbis_durum_adi) {
+                hucre = verbisRozet(firma.verbis_durum_kod, firma.verbis_durum_adi) +
+                    `<br><small class="${Number(firma.verbis_kontrol_zamani) ? 'text-danger' : 'text-muted'}"` +
+                    `${Number(firma.verbis_kontrol_zamani) ? ' title="Kontrol zamanı geldi"' : ''}>${tarihTr(firma.verbis_kontrol_tarihi)}</small>`;
+            }
+            // Gizli tarih: kolon son kontrole göre sıralansın
+            return `<span class="d-none">${firma.verbis_kontrol_tarihi || '0'}</span>` +
+                `<a href="#" onclick="verbisAc(${firma.firma_id}); return false;" class="text-decoration-none" title="VERBİS kontrolleri">${hucre}</a>`;
+        }
+
+        function verbisAc(firmaId) {
+            $.post('', { action: 'verbis_getir', firma_id: firmaId }, function(r) {
+                if (!r.success) {
+                    showToast(r.message, 'error');
+                    return;
+                }
+                verbisFirma = { id: firmaId, unvan: (r.data.firma_ticari_unvan || '').trim() || r.data.firma_adi };
+                $('#verbisModalLabel').html('<i class="bi bi-shield-check"></i> VERBİS Kontrolü — ' + escapeHtml(r.data.firma_adi));
+                $('#verbis_unvan').text(verbisFirma.unvan);
+                $('#verbis_id').text(r.data.firma_verbis_id || '-');
+                $('#verbisGecmis').html(r.data.gecmis.map(g => `<tr>
+                        <td class="text-nowrap">${tarihTr(g.tarih)}</td>
+                        <td>${verbisRozet(g.kod, g.durum)}</td>
+                        <td class="text-break">${escapeHtml(g.aciklama || '-')}</td>
+                        <td>${escapeHtml(g.kullanici || '-')}</td>
+                    </tr>`).join('') || '<tr><td colspan="4" class="text-center text-muted">Henüz kontrol yapılmadı</td></tr>');
+                if (permissions.canEdit) {
+                    $('#verbisForm')[0].reset();
+                    $('#verbis_durum_id').val('').trigger('change');
+                }
+                verbisModal.show();
+            }, 'json').fail(() => showToast('Sunucu hatası oluştu', 'error'));
+        }
+
+        function verbisAra() {
+            const kopya = navigator.clipboard ? navigator.clipboard.writeText(verbisFirma.unvan) : Promise.reject();
+            window.open(<?= json_encode(VerbisServis::SORGU_ADRESI) ?>, '_blank', 'noopener');
+            kopya.then(() => showToast('Unvan kopyalandı', 'success'), () => showToast('Unvan kopyalanamadı, elle yazın', 'warning'));
+        }
+
+        function verbisKaydet(idOnay) {
+            const $dugme = $('#btnVerbisKaydet').prop('disabled', true);
+            const veri = $('#verbisForm').serialize() + '&' + $.param({ action: 'verbis_kaydet', firma_id: verbisFirma.id, id_onay: idOnay ? 1 : '' });
+            $.post('', veri, function(r) {
+                if (r.success) {
+                    verbisModal.hide();
+                    showToast(r.message, 'success');
+                    loadFirmaList();
+                } else if (r.onay_gerekli) {
+                    confirmAction('ID uyuşmuyor, yine de kaydedilsin mi?', r.message, () => verbisKaydet(true));
+                } else {
+                    showToast(r.message, 'error');
+                }
+            }, 'json').fail(() => showToast('Sunucu hatası oluştu', 'error')).always(() => $dugme.prop('disabled', false));
+        }
+
+        $(document).ready(function() {
+            if (!permissions.canViewVerbis) return;
+            verbisModal = new bootstrap.Modal(document.getElementById('verbisModal'));
+            $('#verbis_durum_id').select2({
+                theme: 'bootstrap-5',
+                width: '100%',
+                dropdownParent: $('#verbisModal'),
+                placeholder: 'Seçiniz...',
+                language: { noResults: () => 'Sonuç bulunamadı' }
+            }).on('change', function() {
+                // Detay adresi yalnız kayıtlı sonucunda istenir
+                $('#verbis_adres_alani').toggle($(this).find(':selected').data('kod') === 'kayitli');
+            });
+            $('#btnVerbisAra').on('click', verbisAra);
+            $('#verbisForm').on('submit', function(e) {
+                e.preventDefault();
+                verbisKaydet(false);
+            });
+        });
 
         // Aktivasyon penceresi (sms-aktivasyon-modal.php) kaydettiğinde liste yenilenir
         function asamaYenile() {
