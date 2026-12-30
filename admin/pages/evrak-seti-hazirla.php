@@ -48,7 +48,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && (isset($_GET['indir']) || isset($_GE
         $tam = $kayit ? BelgeHelper::tamYol($kayit['evrak_set_dosya_yolu']) : null;
         $ad = $kayit['evrak_set_dosya_adi'] ?? '';
     } else {
-        $sablon = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $_GET['sablon_indir']) : null;
+        $sablon = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $firmaScopeIds, $_GET['sablon_indir']) : null;
         $tam = ($sablon && $sablon['evrak_sablon_dosya_yolu']) ? BelgeHelper::tamYol($sablon['evrak_sablon_dosya_yolu']) : null;
         $ad = $sablon ? EvrakSablonHelper::dosyaAdi($sablon['evrak_sablon_adi'] . ' (Şablon)', []) . '.' . strtolower(pathinfo($sablon['evrak_sablon_dosya_yolu'], PATHINFO_EXTENSION)) : '';
     }
@@ -87,7 +87,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'tanimlar':
                 echo json_encode(['success' => true, 'data' => [
                     'degiskenler' => EvrakSetServis::degiskenler($db),
-                    'sablonlar'   => EvrakSetServis::sablonlar($db, !$sablonYonetimi),
+                    'sablonlar'   => EvrakSetServis::sablonlar($db, $firmaScopeIds, !$sablonYonetimi),
                     'olusturanlar'=> EvrakSetServis::olusturanlar($db, $firmaScopeIds),
                     'kural_secenekleri' => $sablonYonetimi ? EvrakSetServis::kuralSecenekleri($db) : null,
                 ]]);
@@ -135,7 +135,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
 
             case 'sablon_get':
-                $s = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $_POST['evrak_sablon_id'] ?? 0) : null;
+                $s = $sablonYonetimi ? EvrakSetServis::sablonGetir($db, $firmaScopeIds, $_POST['evrak_sablon_id'] ?? 0) : null;
                 if ($s) {
                     unset($s['evrak_sablon_dosya_yolu']);
                     $s['kurallar'] = EvrakSetServis::sablonKurallari($db)[(int)$s['evrak_sablon_id']] ?? [];
@@ -145,13 +145,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             case 'sablon_save':
                 echo json_encode($sablonYonetimi
-                    ? EvrakSetServis::sablonKaydet($db, $permissions, $user['kullanici_id'], $_POST, $_FILES)
+                    ? EvrakSetServis::sablonKaydet($db, $firmaScopeIds, $permissions, $user['kullanici_id'], $_POST, $_FILES)
                     : ['success' => false, 'message' => 'Şablon yönetimi yetkiniz yok.']);
                 break;
 
             case 'sablon_delete':
                 echo json_encode($sablonYonetimi
-                    ? EvrakSetServis::sablonSil($db, $permissions, $user['kullanici_id'], $_POST['evrak_sablon_id'] ?? 0)
+                    ? EvrakSetServis::sablonSil($db, $firmaScopeIds, $permissions, $user['kullanici_id'], $_POST['evrak_sablon_id'] ?? 0)
                     : ['success' => false, 'message' => 'Şablon yönetimi yetkiniz yok.']);
                 break;
 
@@ -307,6 +307,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                                     </span>
                                                 </label>
                                                 <div id="oneriBilgi"></div>
+                                                <div id="ozelBilgi"></div>
                                                 <div class="row g-2" id="sablonSecimListesi"></div>
                                             </div>
                                         </div>
@@ -512,6 +513,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <small class="text-muted" id="sablonDosyaYardim">En fazla <?= EvrakSetServis::SABLON_MAX_MB ?> MB. DOCX'te tanımsız <code>{{değişken}}</code> kabul edilmez; DOC ve PDF doldurulmadan olduğu gibi eklenir.</small>
                             </div>
                             <div class="col-md-12">
+                                <label for="evrak_sablon_firma_id" class="form-label">Firmaya Özel</label>
+                                <select class="form-select" id="evrak_sablon_firma_id" name="evrak_sablon_firma_id" style="width: 100%;"><option value=""></option></select>
+                                <small class="text-muted">Boş bırakılırsa şablon ortaktır. Firma seçilirse evrak yalnız o firmada görünür ve işaretli gelir.</small>
+                            </div>
+                            <div class="col-md-12" id="kuralBolumu">
                                 <input type="hidden" name="kurallar_gonderildi" value="1">
                                 <label class="form-label d-flex justify-content-between">
                                     <span>Kimlere Önerilir</span>
@@ -653,6 +659,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 });
                 $('button[data-bs-target="#tabSablonlar"]').on('shown.bs.tab', () => sablonTable.columns.adjust());
                 $('#sablonForm').on('submit', function(e) { e.preventDefault(); sablonKaydet(); });
+                $('#evrak_sablon_firma_id').select2({ theme: 'bootstrap-5', width: '100%', placeholder: 'Tüm firmalar (ortak şablon)', allowClear: true, dropdownParent: $('#sablonModal') })
+                    .on('change', function() { $('#kuralBolumu').toggleClass('d-none', !!this.value); });
                 $('#kuralEkleLink').on('click', function(e) { e.preventDefault(); kuralSatirEkle({}); });
                 $('#kuralSatirlari').on('click', '.kural-kaldir', function() { $(this).closest('.kural-satir').remove(); });
             }
@@ -668,7 +676,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             loadTanimlar();
             loadStats();
 
-            $('#firma_id').on('change', function() { yenidenIdler = null; firmaOneri = null; firmaBilgiYukle($(this).val(), true); });
+            $('#firma_id').on('change', function() { yenidenIdler = null; firmaOneri = null; ozelSablonlariGoster(); firmaBilgiYukle($(this).val(), true); });
             $('#eksikMesajLink').on('click', function(e) { e.preventDefault(); eksikMesajGoster(); });
             $('#sablonSecimListesi').on('change', '.sablon-sec', eksikleriIsaretle);
             $('#tumSablonlariSec').on('click', e => { e.preventDefault(); $('.sablon-sec').data('secili', true); $('.sablon-sec:not(:disabled)').prop('checked', true); eksikleriIsaretle(); });
@@ -723,10 +731,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!r.success) return;
                 const $f = $('#firma_id').empty().append(new Option('', '', false, false));
                 const $filtre = $('#filter_firma_id');
+                const $ozel = $('#evrak_sablon_firma_id');
                 r.data.forEach(f => {
                     const etiket = f.firma_vkn_tc ? `${f.firma_adi} (${f.firma_vkn_tc})` : f.firma_adi;
                     $f.append(new Option(etiket, f.firma_id, false, false));
                     $filtre.append(new Option(etiket, f.firma_id, false, false));
+                    $ozel.append(new Option(etiket, f.firma_id, false, false));
                 });
                 // Firma Yönetimi'nden geliş: ?firma_id=
                 const urlFirma = new URLSearchParams(window.location.search).get('firma_id');
@@ -760,28 +770,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 // Evrak seçimi
                 const $liste = $('#sablonSecimListesi').empty();
-                const aktifler = sablonlar.filter(s => s.Durum == 1);
+                const aktifler = sablonlar.filter(s => s.Durum == 1 && !s.evrak_sablon_firma_id);
                 if (!aktifler.length) {
                     $liste.append('<div class="col-12 text-muted">Tanımlı aktif şablon yok.</div>');
                 }
-                aktifler.forEach(s => {
-                    const dosyaYok = s.dosya_var != 1;
-                    $liste.append(`
-                        <div class="col-md-6 col-xl-4">
-                            <div class="sablon-kart ${dosyaYok ? 'pasif' : ''}">
-                                <div class="form-check form-switch">
-                                    <input class="form-check-input sablon-sec" type="checkbox" role="switch" id="sablon_${s.evrak_sablon_id}" name="sablon_ids[]" value="${s.evrak_sablon_id}" ${dosyaYok ? 'disabled' : 'checked'}>
-                                    <label class="form-check-label fw-semibold" for="sablon_${s.evrak_sablon_id}">${escapeHtml(s.evrak_sablon_adi)}</label>
-                                </div>
-                                ${s.evrak_sablon_aciklama ? `<small class="text-muted d-block">${escapeHtml(s.evrak_sablon_aciklama)}</small>` : ''}
-                                ${dosyaYok ? '<small class="text-danger"><i class="bi bi-exclamation-triangle"></i> Şablon dosyası yok</small>' : ''}
-                            </div>
-                        </div>`);
-                });
+                aktifler.forEach(s => $liste.append(sablonKarti(s)));
+                ozelSablonlariGoster();
 
                 // Filtre: evrak ve hazırlayan
                 const $fs = $('#filter_sablon_kod').find('option:not([value=""])').remove().end();
-                sablonlar.forEach(s => $fs.append(new Option(s.evrak_sablon_adi, s.evrak_sablon_kod, false, false)));
+                sablonlar.forEach(s => $fs.append(new Option(s.evrak_sablon_adi + (s.sablon_firma_adi ? ` (${s.sablon_firma_adi})` : ''), s.evrak_sablon_kod, false, false)));
                 $fs.trigger('change.select2');
                 const $fo = $('#filter_olusturan_id').find('option:not([value=""])').remove().end();
                 (r.data.olusturanlar || []).forEach(o => $fo.append(new Option(o.ad, o.kullanici_id, false, false)));
@@ -800,6 +798,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 oneriUygula();
                 eksikleriIsaretle();
             }, 'json');
+        }
+
+        function sablonKarti(s) {
+            const dosyaYok = s.dosya_var != 1;
+            return `
+                <div class="col-md-6 col-xl-4${s.evrak_sablon_firma_id ? ' sablon-ozel' : ''}">
+                    <div class="sablon-kart ${dosyaYok ? 'pasif' : ''}">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input sablon-sec" type="checkbox" role="switch" id="sablon_${s.evrak_sablon_id}" name="sablon_ids[]" value="${s.evrak_sablon_id}" ${dosyaYok ? 'disabled' : 'checked'}>
+                            <label class="form-check-label fw-semibold" for="sablon_${s.evrak_sablon_id}">${escapeHtml(s.evrak_sablon_adi)}</label>
+                        </div>
+                        ${s.evrak_sablon_firma_id ? '<span class="badge text-bg-primary">Firmaya özel</span>' : ''}
+                        ${s.evrak_sablon_aciklama ? `<small class="text-muted d-block">${escapeHtml(s.evrak_sablon_aciklama)}</small>` : ''}
+                        ${dosyaYok ? '<small class="text-danger"><i class="bi bi-exclamation-triangle"></i> Şablon dosyası yok</small>' : ''}
+                    </div>
+                </div>`;
+        }
+
+        // Ortak şablonlar ve seçili firmanın kendi şablonları
+        function firmayaUygun(s) {
+            return !s.evrak_sablon_firma_id || String(s.evrak_sablon_firma_id) === String($('#firma_id').val() || '');
+        }
+
+        // Seçili firmanın özel evraklarını listenin başına koyar, başka firmanınkileri kaldırır
+        function ozelSablonlariGoster() {
+            const ozeller = sablonlar.filter(s => s.Durum == 1 && s.evrak_sablon_firma_id && firmayaUygun(s));
+            $('#sablonSecimListesi .sablon-ozel').remove();
+            $('#sablonSecimListesi').prepend(ozeller.map(sablonKarti).join(''));
+            $('#ozelBilgi').html(ozeller.length
+                ? `<div class="alert alert-info small py-2 mb-2"><i class="bi bi-info-circle"></i> Bu firmaya özel metin var: ${escapeHtml(ozeller.map(s => s.evrak_sablon_adi).join(', '))}. Yerine geçtiği ortak evrakın işaretini kaldırın.</div>` : '');
         }
 
         // Firmanın kurallara uyan evraklarını işaretler; "Yeniden hazırla"da önceki setin seçimi korunur
@@ -968,7 +996,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // Aktif şablonlarda kullanılan, firmada boş olan alanlar (zorunlu olmayanlar dahil)
         function eksikMesajAlanlari() {
             const kullanilan = new Set();
-            sablonlar.filter(s => s.Durum == 1 && s.dosya_var == 1).forEach(s => (s.degiskenler || []).forEach(k => kullanilan.add(k)));
+            sablonlar.filter(s => s.Durum == 1 && s.dosya_var == 1 && firmayaUygun(s)).forEach(s => (s.degiskenler || []).forEach(k => kullanilan.add(k)));
             return firmaDetay.filter(d => !d.deger && kullanilan.has(d.kod));
         }
 
@@ -1103,7 +1131,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 sablonTable.row.add([
                     s.evrak_sablon_sira_no,
                     `<strong>${escapeHtml(s.evrak_sablon_adi)}</strong><br><small class="text-muted">${escapeHtml(s.evrak_sablon_kod)}${s.dosya_var == 1 ? ' · ' + escapeHtml((s.uzanti || '').toUpperCase()) + ' · ' + formatBoyut(s.dosya_boyut) : ' · <span class="text-danger">dosya yok</span>'}${s.evrak_sablon_klasor ? `<br><i class="bi bi-folder2"></i> ${escapeHtml(s.evrak_sablon_klasor)}` : ''}</small>`,
-                    (s.kurallar || []).map(k => `<span class="badge text-bg-info me-1">${escapeHtml(kuralMetni(k))}</span>`).join('') || '<span class="text-muted">Herkese</span>',
+                    s.evrak_sablon_firma_id ? `<span class="badge text-bg-primary text-wrap">Yalnız ${escapeHtml(s.sablon_firma_adi)}</span>` : (s.kurallar || []).map(k => `<span class="badge text-bg-info me-1">${escapeHtml(kuralMetni(k))}</span>`).join('') || '<span class="text-muted">Herkese</span>',
                     (s.degiskenler || []).map(degiskenRozet).join(' ') || '<span class="text-muted">-</span>',
                     escapeHtml(s.evrak_sablon_cikti_adi),
                     `${s.kullanim} set`,
@@ -1143,6 +1171,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             document.getElementById('sablonForm').reset();
             $('#kuralSatirlari').empty();
             $('#evrak_sablon_id').val('');
+            $('#evrak_sablon_firma_id').val('').trigger('change');
             $('#sablonModalLabel').text('Yeni Şablon');
             $('#sablonDosyaZorunlu').removeClass('d-none');
             sablonModal.show();
@@ -1156,6 +1185,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $('#kuralSatirlari').empty();
                 (s.kurallar || []).forEach(kuralSatirEkle);
                 $('#evrak_sablon_id').val(s.evrak_sablon_id);
+                // Pasif firma listede yoktur; kayıtlı seçim kaybolmasın
+                const $ozel = $('#evrak_sablon_firma_id');
+                if (s.evrak_sablon_firma_id && !$ozel.find(`option[value="${s.evrak_sablon_firma_id}"]`).length) {
+                    $ozel.append(new Option(s.sablon_firma_adi, s.evrak_sablon_firma_id, false, false));
+                }
+                $ozel.val(s.evrak_sablon_firma_id || '').trigger('change');
                 $('#evrak_sablon_adi').val(s.evrak_sablon_adi);
                 $('#evrak_sablon_kod').val(s.evrak_sablon_kod);
                 $('#evrak_sablon_aciklama').val(s.evrak_sablon_aciklama || '');

@@ -54,19 +54,24 @@ class EvrakSetServis {
     }
 
     /**
-     * Şablonlar + her şablonda kullanılan değişkenler (dosya taranır)
+     * Şablonlar + her şablonda kullanılan değişkenler (dosya taranır).
+     * Firmaya özel şablon yalnız o firma kapsamdaysa gelir.
      */
-    public static function sablonlar($db, $yalnizAktif = true) {
+    public static function sablonlar($db, $firmaScopeIds, $yalnizAktif = true) {
+        [$scopeSql, $scopeParams] = PageAuth::firmaScopeWhere($firmaScopeIds, 's.evrak_sablon_firma_id');
         $sablonlar = $db->fetchAll("
             SELECT s.evrak_sablon_id, s.evrak_sablon_kod, s.evrak_sablon_adi, s.evrak_sablon_aciklama,
                    s.evrak_sablon_dosya_yolu, s.evrak_sablon_cikti_adi, s.evrak_sablon_klasor, s.evrak_sablon_sira_no, s.Durum,
+                   s.evrak_sablon_firma_id, f.firma_adi AS sablon_firma_adi,
                    CONVERT(VARCHAR(19), ISNULL(s.GuncellemeTarihi, s.OlusturmaTarihi), 120) AS son_islem,
                    (SELECT COUNT(*) FROM dbo.Firma_EvrakSetleri e
                      WHERE e.Durum = 1 AND e.evrak_set_sablonlar LIKE '%\"kod\":\"' + s.evrak_sablon_kod + '\"%') AS kullanim
             FROM dbo.tanim_EvrakSablonlari s
-            " . ($yalnizAktif ? "WHERE s.Durum = 1" : "") . "
+            LEFT JOIN dbo.Firmalar f ON f.firma_id = s.evrak_sablon_firma_id
+            WHERE (s.evrak_sablon_firma_id IS NULL OR $scopeSql)
+            " . ($yalnizAktif ? "AND s.Durum = 1" : "") . "
             ORDER BY s.evrak_sablon_sira_no, s.evrak_sablon_adi
-        ");
+        ", $scopeParams);
         $kurallar = self::sablonKurallari($db);
         foreach ($sablonlar as &$s) {
             $s['kurallar'] = $kurallar[(int)$s['evrak_sablon_id']] ?? [];
@@ -148,7 +153,7 @@ class EvrakSetServis {
 
     /**
      * Firmaya önerilen şablonlar. Kuralı olmayan şablon herkese önerilir; kuralda boş koşul "fark etmez",
-     * birden fazla kuraldan birinin uyması yeter.
+     * birden fazla kuraldan birinin uyması yeter. Firmaya özel şablon kurala bakılmadan yalnız kendi firmasına önerilir.
      *
      * @return array ['sablonlar' => [id, ...], 'uyarilar' => [metin, ...]]
      */
@@ -165,8 +170,16 @@ class EvrakSetServis {
         $onerilen = [];
         $unvandan = [];
         $turGerekli = $sektorGerekli = false;
-        foreach ($db->fetchAll("SELECT evrak_sablon_id, evrak_sablon_adi FROM dbo.tanim_EvrakSablonlari WHERE Durum = 1 ORDER BY evrak_sablon_sira_no") as $s) {
+        foreach ($db->fetchAll("
+            SELECT evrak_sablon_id, evrak_sablon_adi, evrak_sablon_firma_id FROM dbo.tanim_EvrakSablonlari
+            WHERE Durum = 1 AND (evrak_sablon_firma_id IS NULL OR evrak_sablon_firma_id = ?)
+            ORDER BY evrak_sablon_sira_no
+        ", [(int)$firmaId]) as $s) {
             $id = (int)$s['evrak_sablon_id'];
+            if ($s['evrak_sablon_firma_id'] !== null) {
+                $onerilen[] = $id;
+                continue;
+            }
             $uygun = empty($kurallar[$id]);
             $unvanBekler = false;
             foreach ($kurallar[$id] ?? [] as $k) {
@@ -423,10 +436,11 @@ class EvrakSetServis {
             SELECT evrak_sablon_id, evrak_sablon_kod, evrak_sablon_adi, evrak_sablon_dosya_yolu, evrak_sablon_cikti_adi, evrak_sablon_klasor
             FROM dbo.tanim_EvrakSablonlari
             WHERE Durum = 1 AND evrak_sablon_id IN ($yerTutucu)
+              AND (evrak_sablon_firma_id IS NULL OR evrak_sablon_firma_id = ?)
             ORDER BY evrak_sablon_sira_no, evrak_sablon_adi
-        ", $sablonIds);
+        ", array_merge($sablonIds, [$firmaId]));
         if (count($sablonlar) !== count($sablonIds)) {
-            return ['success' => false, 'message' => 'Seçilen evraklardan biri bulunamadı veya pasif.'];
+            return ['success' => false, 'message' => 'Seçilen evraklardan biri bulunamadı, pasif veya başka firmaya özel.'];
         }
 
         $cozum = self::firmaDegerleri($db, $firmaId, (array)($post['deger'] ?? []));
@@ -860,7 +874,11 @@ class EvrakSetServis {
             FROM dbo.Firma_EvrakSetleri e
             WHERE e.Durum = 1 AND $scopeSql
         ", $scopeParams);
-        $sablon = $db->fetchOne("SELECT COUNT(*) AS sayi FROM dbo.tanim_EvrakSablonlari WHERE Durum = 1");
+        [$sablonSql, $sablonParams] = PageAuth::firmaScopeWhere($firmaScopeIds, 'evrak_sablon_firma_id');
+        $sablon = $db->fetchOne("
+            SELECT COUNT(*) AS sayi FROM dbo.tanim_EvrakSablonlari
+            WHERE Durum = 1 AND (evrak_sablon_firma_id IS NULL OR $sablonSql)
+        ", $sablonParams);
         return [
             'toplam' => (int)($ozet['toplam'] ?? 0),
             'bu_ay'  => (int)($ozet['bu_ay'] ?? 0),
@@ -968,11 +986,18 @@ class EvrakSetServis {
     /* Şablon yönetimi                                                     */
     /* ------------------------------------------------------------------ */
 
-    public static function sablonGetir($db, $id) {
-        return $db->fetchOne("SELECT * FROM dbo.tanim_EvrakSablonlari WHERE evrak_sablon_id = ?", [(int)$id]);
+    /** Kapsam dışındaki firmaya özel şablon bulunamadı sayılır */
+    public static function sablonGetir($db, $firmaScopeIds, $id) {
+        $s = $db->fetchOne("
+            SELECT s.*, f.firma_adi AS sablon_firma_adi
+            FROM dbo.tanim_EvrakSablonlari s
+            LEFT JOIN dbo.Firmalar f ON f.firma_id = s.evrak_sablon_firma_id
+            WHERE s.evrak_sablon_id = ?
+        ", [(int)$id]);
+        return $s && ($s['evrak_sablon_firma_id'] === null || self::kapsamda($firmaScopeIds, $s['evrak_sablon_firma_id'])) ? $s : null;
     }
 
-    public static function sablonKaydet($db, $permissions, $userId, $post, $files) {
+    public static function sablonKaydet($db, $firmaScopeIds, $permissions, $userId, $post, $files) {
         $id = (int)($post['evrak_sablon_id'] ?? 0);
         if (($id > 0 && empty($permissions['can_edit'])) || ($id === 0 && empty($permissions['can_add']))) {
             return ['success' => false, 'message' => 'Bu işlem için yetkiniz yok.'];
@@ -984,6 +1009,7 @@ class EvrakSetServis {
         $ciktiAdi = trim((string)($post['evrak_sablon_cikti_adi'] ?? ''));
         $klasorAdi = trim((string)($post['evrak_sablon_klasor'] ?? ''), " /\\");
         $sira = (int)($post['evrak_sablon_sira_no'] ?? 0);
+        $ozelFirmaId = (int)($post['evrak_sablon_firma_id'] ?? 0) ?: null;
         $durum = !empty($post['Durum']) ? 1 : 0;
 
         if (!preg_match('/^[A-Z0-9_]{2,50}$/', $kod)) {
@@ -1001,13 +1027,17 @@ class EvrakSetServis {
         if (mb_strlen($klasorAdi) > 200) {
             return ['success' => false, 'message' => 'Klasör en fazla 200 karakter olabilir.'];
         }
+        if ($ozelFirmaId !== null && (!self::kapsamda($firmaScopeIds, $ozelFirmaId)
+            || !$db->fetchOne("SELECT firma_id FROM dbo.Firmalar WHERE firma_id = ?", [$ozelFirmaId]))) {
+            return ['success' => false, 'message' => 'Firmaya özel seçimi geçersiz.'];
+        }
 
         $cakisan = $db->fetchOne("SELECT evrak_sablon_id FROM dbo.tanim_EvrakSablonlari WHERE evrak_sablon_kod = ? AND evrak_sablon_id <> ?", [$kod, $id]);
         if ($cakisan) {
             return ['success' => false, 'message' => 'Bu kod başka bir şablonda kullanılıyor.'];
         }
 
-        $mevcut = $id > 0 ? self::sablonGetir($db, $id) : null;
+        $mevcut = $id > 0 ? self::sablonGetir($db, $firmaScopeIds, $id) : null;
         if ($id > 0 && !$mevcut) {
             return ['success' => false, 'message' => 'Şablon bulunamadı.'];
         }
@@ -1074,6 +1104,7 @@ class EvrakSetServis {
             'evrak_sablon_cikti_adi' => $ciktiAdi,
             'evrak_sablon_klasor'    => $klasorAdi !== '' ? $klasorAdi : null,
             'evrak_sablon_sira_no'   => $sira,
+            'evrak_sablon_firma_id'  => $ozelFirmaId,
             'Durum'                  => $durum,
         ];
         if ($yeniYol) {
@@ -1117,11 +1148,11 @@ class EvrakSetServis {
         return ['success' => true, 'message' => $mevcut ? 'Şablon güncellendi.' : 'Şablon eklendi.'];
     }
 
-    public static function sablonSil($db, $permissions, $userId, $id) {
+    public static function sablonSil($db, $firmaScopeIds, $permissions, $userId, $id) {
         if (empty($permissions['can_delete'])) {
             return ['success' => false, 'message' => 'Silme yetkiniz yok.'];
         }
-        $s = self::sablonGetir($db, $id);
+        $s = self::sablonGetir($db, $firmaScopeIds, $id);
         if (!$s) {
             return ['success' => false, 'message' => 'Şablon bulunamadı.'];
         }

@@ -770,6 +770,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $checks[] = "$kullanicicount kullanıcı";
                 }
 
+                $sabloncount = $db->fetchOne("SELECT count(*) as count FROM dbo.tanim_EvrakSablonlari WHERE evrak_sablon_firma_id = ?", [$firmaid])['count'] ?? 0;
+                if ($sabloncount > 0) {
+                    $checks[] = "$sabloncount firmaya özel evrak şablonu";
+                }
+
                 // Kullaniliyorsa silinemez
                 if (!empty($checks)) {
                     $message = "Bu firma silinemez! Şu kayıtlarda kullanılıyor: " . implode(', ', $checks);
